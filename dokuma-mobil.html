@@ -790,7 +790,12 @@ function ortakDepoDuzeltHesapla(giris, sevk, baslangicMs, yeni) {
 }
 
 /** Sevk defteri satırlarından (kumas_stok, notlarda [DD_V2]; siparis_id + kalem_idx) kalem başına sevk edilen:
- *  Map("sipariş|kalem" → { mt, kg, ad }). Çıkış satırı eksi yazıldığı için mutlak değer toplanır. */
+ *  Map("sipariş|kalem" → { mt, kg, ad }). Çıkış satırı eksi yazıldığı için mutlak değer toplanır.
+ *  İŞARETLİ DEFTER (Boyahane E2, 18.11.2026 — SQL 30 `v_dokuma_depo_bugun` 2. sürümün `defter` CTE'si ile AYNI kural):
+ *  metre ya da kg ARTI olan satır GİRİŞtir (boyahaneden dönen ham mal — "iade"): katkısı EKSİ → sevk edilen düşer, kalan geri artar
+ *  (ortakDepoKalan `mt − sevk.mt`). Değer yine mutlak; adet (cuval_sayisi) çıkışta da ARTI yazıldığından YÖN metre / kg işaretinden okunur.
+ *  Bugünkü veride artı [DD_V2] satırı yok (18.11 canlı okuma) → eski sayılar değişmez. Net sevk eksiye düşebilir (iade > çıkış); kalan
+ *  hesabı bunu aynen alır (SQL gibi — kırpma yalnız kalanda `greatest(0, …)`). */
 function ortakDepoDefterTopla(rows) {
     const m = new Map();
     (rows || []).forEach((r) => {
@@ -799,12 +804,47 @@ function ortakDepoDefterTopla(rows) {
         if (r.siparis_id == null || !Number.isFinite(ki)) return;
         const k = String(r.siparis_id) + '|' + ki;
         const t = m.get(k) || { mt: 0, kg: 0, ad: 0 };
-        t.mt += Math.abs(parseFloat(r.miktar_mt) || 0);
-        t.kg += Math.abs(parseFloat(r.miktar_kg) || 0);
-        t.ad += Math.abs(parseInt(r.cuval_sayisi, 10) || 0);
+        const mtV = parseFloat(r.miktar_mt) || 0, kgV = parseFloat(r.miktar_kg) || 0;
+        const isaret = (mtV > 0 || kgV > 0) ? -1 : 1;   /* GİRİŞ (iade): EKSİ — sevki geri ekler */
+        t.mt += isaret * Math.abs(mtV);
+        t.kg += isaret * Math.abs(kgV);
+        t.ad += isaret * Math.abs(parseInt(r.cuval_sayisi, 10) || 0);
         m.set(k, t);
     });
     return m;
+}
+
+/* ── Boyahane etiketleri (Boyahane E2, 18.11.2026) ───────────────────── */
+
+/** Boyahane depo satırı etiket adları — SQL 30 `erp_boya_etiket(p_ad)` ile AYNI metin (bekçi karşılaştırır):
+ *  GRUP → 'BOYA_GRUP', HAREKET → 'BOYA_HAREKET', IADE → '[BOYA_IADE]' (köşeli parantezli, değersiz etiket), SEVK_YER → 'BOYAHANE' (hedef adı, [SEVK_YER:…] etiketinin DEĞERİ);
+ *  başka ad → null. Satır notunda: [SEVK_YER:BOYAHANE][BOYA_GRUP:<grup>][BOYA_HAREKET:<ilk hareketin kimliği — soy hattı>]([BOYA_IADE]). */
+function ortakBoyaEtiket(ad) {
+    switch (String(ad == null ? '' : ad).toUpperCase()) {
+        case 'GRUP': return 'BOYA_GRUP';
+        case 'HAREKET': return 'BOYA_HAREKET';
+        case 'IADE': return '[BOYA_IADE]';
+        case 'SEVK_YER': return 'BOYAHANE';
+        default: return null;
+    }
+}
+/** Notlarda boyahane (teslim / iade) etiketi var mı: [BOYA_GRUP:… taşıyan depo satırı boyahane işleminin ürünüdür — yalnız Boyahane ekranından
+ *  düzeltilir / silinir (11 / 07 / 33 / Dokuma Panel kilitleri), fişte iç birim sevki sayılmaz. */
+function ortakBoyaSatiriMi(notlar) {
+    return String(notlar == null ? '' : notlar).indexOf('[' + ortakBoyaEtiket('GRUP') + ':') >= 0;
+}
+/** Boyahane iade (GİRİŞ) satırı mı: notlarda [BOYA_IADE]. */
+function ortakBoyaIadeMi(notlar) {
+    return String(notlar == null ? '' : notlar).indexOf(ortakBoyaEtiket('IADE')) >= 0;
+}
+/** Notlardaki boyahane etiketinin değeri: ortakBoyaEtiketOku(notlar, 'GRUP') → '12' (grup kimliği), 'HAREKET' → hareket kimliği (soy hattı — depo satırı ↔
+ *  hareket bağı için DEĞİL, onun için boya_hareket.depo_ids okunur), 'SEVK_YER' → 'BOYAHANE' ([SEVK_YER:BOYAHANE] varsa). Etiket yoksa ya da değersiz etiket (IADE) için ''. */
+function ortakBoyaEtiketOku(notlar, ad) {
+    const s = String(notlar == null ? '' : notlar), a = String(ad == null ? '' : ad).toUpperCase();
+    if (a === 'SEVK_YER') return s.indexOf('[SEVK_YER:' + ortakBoyaEtiket('SEVK_YER') + ']') >= 0 ? ortakBoyaEtiket('SEVK_YER') : '';
+    if (a !== 'GRUP' && a !== 'HAREKET') return '';
+    const m = new RegExp('\\[' + ortakBoyaEtiket(a) + ':([^\\]]*)\\]').exec(s);
+    return m ? m[1] : '';
 }
 
 /* ── Kesim önünde bekleyen ───────────────────────────────────────────── */
@@ -1009,7 +1049,7 @@ function ortakYikamaKalemPaylari(satirlar, kapatmalar) {
 
 /** Plandaki kumaşlar (KD_URUN_AGACI siparis.kumas_plani.kumaslar) → [{ id, kod, ad, cekme, fazla, kesim_fire, boya_fire }]
  *  (hepsi metin; yüzdeler: cekme = boyahane çekmesi, fazla = sipariş fazlası, kesim_fire = kumaşın kalemlerinin kesim
- *  firesi, boya_fire = boyahane firesi — 10.11.2026). Kimliği (A, B …) boş satır kumaş değildir. */
+ *  firesi, boya_fire = siparişin toplam fire payı — 10.11.2026; adı tarihsel, boyahaneye özel değil — 17.11.2026). Kimliği (A, B …) boş satır kumaş değildir. */
 function ortakKumasPlaniKumaslar(ham) {
     const yazi = (k, a) => String(k && k[a] != null ? k[a] : '');
     return (Array.isArray(ham) ? ham : []).map((k) => ({
@@ -1038,7 +1078,8 @@ function ortakKumasPlaniVarMi(kumaslarHam) {
  *    boyali    = adet × m × (1 + fazla) × (1 + fire). Metre birimli kalem kendi metresiyle girer, kg birimli kalem 0;
  *    dokunur   = kalemin aşamalarında "dokuma" var ya da aşaması hiç tanımlı değil.
  *  Kumaş: { id, kod, ad, cekme, fazla, kesim_fire, boya_fire, cekmePct, fazlaPct, kesimFirePct, boyaFirePct,
- *    hamCarpan = (1 + çekme) × (1 + boyahane firesi), kalemler (satırlar, kalem sırasıyla), oncuKi (İLK kalemi — dokuma
+ *    hamCarpan = 1 ÷ ((1 − çekme) × (1 − toplam fire)) — yüzdeler GİDEN ham kumaşa göre (17.11.2026),
+ *    kalemler (satırlar, kalem sırasıyla), oncuKi (İLK kalemi — dokuma
  *    girişi oraya yazılır), dokunur (kalemlerinden biri dokunuyorsa), boyali (kalemlerin toplamı), ham = boyali × hamCarpan }
  *  Dönen: { var (planda kumaş var mı), kumaslar, satirlar (her kalem, kumaşı olmayan da) }. */
 function ortakKumasPlani(kumaslarHam, kalemler, kalemAgaci) {
@@ -1047,7 +1088,11 @@ function ortakKumasPlani(kumaslarHam, kalemler, kalemAgaci) {
         k.fazlaPct = ortakSayi(k.fazla);
         k.kesimFirePct = ortakSayi(k.kesim_fire);
         k.boyaFirePct = ortakSayi(k.boya_fire);
-        k.hamCarpan = (1 + k.cekmePct / 100) * (1 + k.boyaFirePct / 100);
+        /* Çekme ve toplam fire GİDEN ham kumaşa göre (17.11.2026, kullanıcı: "10.000 gitti, 8.000 geldi → %20 çekme"):
+           kalan oran = (1 − çekme) × (1 − fire), ham = boyalı ÷ kalan oran. Eskiden boyalıya göreydi (× (1 + çekme) × (1 + fire)) —
+           ham ihtiyaç az çıkıyordu (SP747: %17 / %7 ile ≈ %3,5). %100 ve üstü yüzde hesaplanamaz → çarpan 0 (ham 0). */
+        const kalanOran = (1 - k.cekmePct / 100) * (1 - k.boyaFirePct / 100);
+        k.hamCarpan = kalanOran > 0 ? 1 / kalanOran : 0;
         k.kalemler = [];
         k.oncuKi = null;
         k.dokunur = false;
@@ -1091,6 +1136,17 @@ function ortakKumasPlani(kumaslarHam, kalemler, kalemAgaci) {
     });
     kumaslar.forEach((km) => { km.ham = km.boyali * km.hamCarpan; });
     return { var: kumaslar.length > 0, kumaslar, satirlar };
+}
+
+/** Kumaşın her ekranda görünen adı (11.11.2026, kullanıcı: "kumaş tarak eni kumaş adının yanında yazsın, karıştırmasın kimse" —
+ *  SP747'de iki kumaşın adı aynıydı, yalnız harfi farklıydı): "<ad> · tarak eni <en> · kumaş <A>". Tarak eni stok kartından
+ *  (kumas_kutuphanesi.tarak_eni); platform okur, burada yalnız metin kurulur. Ad yoksa "Kumaş <A>". Dört program aynı metni basar. */
+function ortakKumasAdiEtiket(km, tarakEni) {
+    const ad = String((km && (km.ad || km.kod)) || '').trim();
+    const t = String(tarakEni == null ? '' : tarakEni).trim();
+    const id = String((km && km.id) || '').trim();
+    const tarak = t ? ' · tarak eni ' + t : '';
+    return ad ? ad + tarak + (id ? ' · kumaş ' + id : '') : ('Kumaş ' + id).trim() + tarak;
 }
 
 /** Kalemin kumaşı (ortakKumasPlani çıktısından): kumaş nesnesi | null (kalem bir kumaşa bağlı değil). */
@@ -1148,7 +1204,7 @@ function yapiModulleri() {
         { k: 'stok_sayim', m: 'M3', ad: 'Stok sayımı (pilot yazma)', hazir: true, yeni: true },   /* assets/stok-sayim.js */
         { k: 'uretim_yazma', m: 'M4', ad: 'Üretim yazma (dokuma)', hazir: true, yeni: true },   /* yapiUretimDene · ekran geçişi yapiUretimYaz (01.11) */
         { k: 'depo', m: 'M5', ad: 'Depo ve sevk yazma (ekleme)', hazir: true, yeni: false },   /* yapiDepoDene */
-        { k: 'fason', m: 'M6', ad: 'Fason ve terbiye', hazir: true, yeni: true },   /* yapiFasonOkuKiyas + yapiFasonDene (21.10) · ekran geçişi yapiFasonYaz / yapiFasonOkumaKaynagi (30.10) */
+        { k: 'fason', m: 'M6', ad: 'Fason', hazir: true, yeni: true },   /* yapiFasonOkuKiyas + yapiFasonDene (21.10) · ekran geçişi yapiFasonYaz / yapiFasonOkumaKaynagi (30.10) */
         { k: 'recete', m: 'M7', ad: 'Ürün ağacı ve kumaş planı', hazir: true, yeni: true },   /* yapiReceteKiyasEkle (M7a, 22.10 gece) · ekran geçişi yapiReceteYeniKaplar / yapiReceteYaz (M7c, 30.10) */
         { k: 'iplik', m: 'M8', ad: 'İplik', hazir: true, yeni: true },   /* yapiIplikOkuKiyas (M8a, 26.10) · yapiIplikDene (M8b) · ekran geçişi yapiIplikYaz / yapiIplikOkumaKaynagi (M8c, 28.10) */
         { k: 'stok_kart', m: 'M9', ad: 'Stok kartları', hazir: true, yeni: false },   /* yapiKartOkuKiyas (M9a, 31.10) · yapiKartDene (M9b, 31.10) */
@@ -1633,7 +1689,7 @@ function yapiDepoDuzeltDeneSonuc(g, r, durum) {
      60 sn'nin olayları atlanır). Fark: 'oku|eksik|<id>' (yeni yerde yok), 'oku|fazla|<id>' (eski yerde yok), 'oku|icerik|<id>'.
      Görünüm kurulu değilse oturumda bir daha okunmaz.
    - YAZMA: olay yazan yerler yazmadan önce aynı olayları (+ varsa depo ters kayıtlarını) erp_fason_yaz'a DENEME olarak sorar (≤1,5 sn):
-     olay + depo birlikte yazan yollar (12 fasonHareketKaydet / Duzelt / Sil, 20 fasonAgacTopluHareketYaz, 23 terbiyeHareketYaz) TEK
+     olay + depo birlikte yazan yollar (12 fasonHareketKaydet / Duzelt / Sil, 20 fasonAgacTopluHareketYaz) TEK
      denemede; diğerleri (föy, iş, kapama, Dokuma Depo yan etkisi) 12 fasonOlayYaz içinde. Boyalı kumaşın Konfeksiyon'a dönüşü (42) Kesim
      önü satırını da aynı denemede gönderir: ek.kesim_onu = [{ olay, siparis_id, kalem_ad, miktar, notlar }] (yazılacak KUMAS_GELIS) ya da
      silmede [{ olay, tur: 'sil', id, iz }] (22.10.2026). Ret → fark 'yaz|<neden>|<anahtar>|<ayrıntı>'
@@ -1770,14 +1826,14 @@ function yapiFasonDeneSonuc(g, r, durum) {
 /* ═══ M6 FASON / TERBİYE · EKRAN GEÇİŞİ (anahtar 'fason' YENI, 30.10.2026) ═══════════════════════════════════════════════
    Karşılaştırmada bir hafta fark 0 (22.10 → 29.10, 85 olay). OKUMA: 12 fasonAkisYukle olayları v_fason_akis'ten okur (siparis_akis'in
    FASON_* satırıyla aynı biçim: id = akış id'si, created_at, notlar = olayın tam hâli); görünüm okunamazsa oturumda eski tabloya döner.
-   YAZMA: fason motorunun olayları + depo ters kayıtları + Terbiye kumaş dönüşünün Kesim önü satırı TEK kapı isteğinde GERÇEK olarak
+   YAZMA: fason motorunun olayları + depo ters kayıtları TEK kapı isteğinde GERÇEK olarak
    (erp_fason_yaz, deneme değil — SQL 14): biri düşerse hiçbiri yazılmaz (eski "depo / Kesim önü satırını geri sil" adımı yok); depo bağı
    (notlar.depo) ve Kesim önü bağı (notlar.konf_gelis) kapıda kurulur, kişi oturumdan. Bağlantı koparsa aynı gid ile bir kez daha
    sorulur (kapı aynı gid'i ikinci kez yazmaz, ilk yazımın sonucunu döner); sürüm kapısının reddi (ERP_ESKI_SURUM) tekrarlanmaz. Kapı
    kurulu değilse bu oturumda eski yazıma dönülür. Olaylar yine siparis_akis'e yazılır (eşitleme fason_hareket'e taşır — eski sürümdeki
    cihaz görmeye devam eder; M6d'de kapanır). Fiyat / ödeme (M6c) değişmez: 12 fasonOlayYaz önce fasonFiyatYolu'ndan geçer, kapıya
    fiyatsız olay gider. Bağlantı yerleri 12 fasonOlayYaz (tek olay) + fasonKapiYaz (olay + depo + Kesim önü: 12 fasonHareketKaydet /
-   Duzelt / Sil, 20 fasonAgacTopluHareketYaz, 23 terbiyeHareketYaz). Mobil fason yazmaz; tabletlerde fason yok. */
+   Duzelt / Sil, 20 fasonAgacTopluHareketYaz). Mobil fason yazmaz; tabletlerde fason yok. */
 function yapiFasonYeniMi() { return yapiYeniMi('fason') && !_yapiFason.kapiYok; }
 
 /** 12 fasonAkisYukle: fason olayları hangi tablodan / görünümden okunsun. */
@@ -2269,7 +2325,7 @@ async function yapiIplikOkuKiyas(eskiSatirlar) {
    ['eksi'] (program eksiye düşeceğini sordu, kullanıcı devam dedi) · ['kart_hareketli'] (hareketi olan kart silinirken uyardı).
    Bağlantı yerleri (ekran): 07 handleSave iplik kartı / depo formu ekle + düzelt (IPLIK_KART · DEPO_HAREKET · SEVKIYAT, yapiIplikEkran)
    · 07 deleteRecord iplik kartı (KART_SIL) · 11 depoHareketDuzeltKaydet / depoHareketSil (DEPO_DUZELT) · 33 fisDuzeltUygula (SEVKIYAT_FISI)
-   · 42 terbiyeRenkKartiHazirla (RENK_KARTI) · stok-sayim.js sayimHareketleriYaz (STOK_SAYIM). Fason ters kaydı M6 kapısında (12).
+   · stok-sayim.js sayimHareketleriYaz (STOK_SAYIM). Fason ters kaydı M6 kapısında (12).
    Tabletler ve yeni mobil iplik yazmaz. Ölçüm _yapiIplikYaz.sayac (istek / fark / hata / gec). */
 var _yapiIplikYaz = { kapiYok: false, sayac: { istek: 0, fark: 0, hata: 0, gec: 0 } };
 
@@ -4628,6 +4684,7 @@ async function urunAraSatirlariGetir(q){
   eslesen.sort((a,b)=>compareSno(a.sip.sno,b.sip.sno));
   const top=eslesen.slice(0,40);
   await Promise.all([getKdBatch(top.map(e=>e.sip.id),KD_TIP),getKdBatch(top.map(e=>e.sip.id),'KD_URUN_AGACI')]);
+  await kumasTarakHazirla();
   const kumasGorulen=new Set();
   return top.map(({sip,k,idx})=>{
     /* Kumaşa bağlı kalem tek tek değil, kumaş olarak (adıyla, metre + kg) çıkar */
@@ -4665,8 +4722,31 @@ function tzKalemKumasi(sip,idx){
   const km=ortakKumasPlaniKalemKumasi(ortakKumasPlani(ham,parseKalemler(sip),ki=>ua['u_'+ki]),idx);
   if(!km||!km.dokunur)return null;
   return{id:km.id,oncuKi:km.oncuKi,kalemSay:km.kalemler.length,kalemler:km.kalemler.map(r=>r.ki),
-    ad:(km.ad||km.kod||'Kumaş')+' · kumaş '+km.id,yalin:km.ad||km.kod||'Kumaş',kod:km.kod||''};
+    ad:ortakKumasAdiEtiket(km,kumasTarakEni(km.kod)),yalin:km.ad||km.kod||'Kumaş',kod:km.kod||''};
 }
+/* Kumaş planı kumaşlarının tarak eni (11.11.2026, kullanıcı: "kumaş tarak eni kumaş adının yanında yazsın, karıştırmasın kimse";
+   ad metni ORTAK ortakKumasAdiEtiket — ana programla aynı). Stok kartından (kumas_kutuphanesi.tarak_eni): yalnız yüklü planlardaki
+   kodlar, bilinmeyen kod varsa TEK küçük istek, 30 dk önbellek. Okunamazsa ad tarak enisiz kalır (iş durmaz). Ürün ağaçları
+   okunduktan hemen sonra çağrılır (getKdBatch ... 'KD_URUN_AGACI'). Yalnız okur. */
+const _kartTarak=new Map();let _kartTarakAt=0;
+async function kumasTarakHazirla(){
+  try{
+    if(Date.now()-_kartTarakAt>30*60000){_kartTarak.clear();_kartTarakAt=Date.now();}
+    const kodlar=new Set();
+    Object.keys(kdCache).forEach(k=>{
+      if(!k.startsWith('KD_URUN_AGACI_'))return;
+      (kdCache[k]?.siparis?.kumas_plani?.kumaslar||[]).forEach(km=>{const c=String(km?.kod||'').trim().toUpperCase();if(c&&!_kartTarak.has(c))kodlar.add(c);});
+    });
+    if(!kodlar.size)return;
+    const eksik=[...kodlar],liste=eksik.map(c=>'"'+c.replace(/["\\]/g,'')+'"').join(',');
+    const{data,error}=await sb.from('kumas_kutuphanesi').select('desen_kodu,stok_kodu,tarak_eni').or(`desen_kodu.in.(${liste}),stok_kodu.in.(${liste})`);
+    if(error)return;
+    eksik.forEach(c=>_kartTarak.set(c,''));
+    (data||[]).forEach(r=>{const t=String(r.tarak_eni||'').trim();if(!t)return;
+      [r.desen_kodu,r.stok_kodu].forEach(c=>{c=String(c||'').trim().toUpperCase();if(c&&kodlar.has(c))_kartTarak.set(c,t);});});
+  }catch(e){console.warn('kumasTarakHazirla',e?.message||e);}
+}
+function kumasTarakEni(kod){return _kartTarak.get(String(kod||'').trim().toUpperCase())||'';}
 
 function gkSatirHtml(r){
   const rid=`${r.siparisId}-${r.kalemIdx}`;
@@ -4901,7 +4981,7 @@ async function vgListeKur(){
   /* Kumaş girişleri kumaşın ADIYLA: yalnız bu siparişlerin ürün ağacı okunur (önbellekli; aramada da adıyla bulunsun) */
   const kumasSid=[...new Set(satirlar.filter(r=>r.kumas).map(r=>String(r.siparisId)))];
   if(kumasSid.length){
-    try{for(let i=0;i<kumasSid.length;i+=60)await getKdBatch(kumasSid.slice(i,i+60),'KD_URUN_AGACI');}
+    try{for(let i=0;i<kumasSid.length;i+=60)await getKdBatch(kumasSid.slice(i,i+60),'KD_URUN_AGACI');await kumasTarakHazirla();}
     catch(e){console.warn('girisler urun agaci',e);}
     satirlar.forEach(r=>{
       if(!r.kumas)return;
@@ -5597,6 +5677,7 @@ async function ddListeKur(){
   const sids=[...new Set(ham.map(h=>h.sid))];
   const parca=[];for(let i=0;i<sids.length;i+=60)parca.push(sids.slice(i,i+60));
   await Promise.all(parca.map(p=>getKdBatch(p,'KD_URUN_AGACI')));
+  await kumasTarakHazirla();
   const sipMap=new Map((_tumSiparisler.length?_tumSiparisler:siparisler).map(x=>[String(x.id),x]));
   return ham.map(h=>{
     const sip=sipMap.get(h.sid)||{id:h.sid,sno:'',firma:'',cins:'[]'};
@@ -5915,6 +5996,9 @@ function ddSevkDefterIdleri(j){
     Yönetici ölçütü doLogin'deki isAdmin ile aynı. */
 function ddSevkDegistirebilirMi(s){
   if(!currentUser)return false;
+  /* Boyahane (E2, 18.11.2026): [BOYA_GRUP:…] taşıyan depo satırı (boyahane teslimi / iadesi) tablette düzenlenmez, geri alınmaz — yalnız ana programın
+     Boyahane ekranından (ORTAK kural ortakBoyaSatiriMi). Asıl kapı ddSevkTazeOku'da (güncel defter satırının notu); burada listedeki kayıt için ön eleme. */
+  if(ortakBoyaSatiriMi(s?.notlar)||ortakBoyaSatiriMi(s?.j?.notlar))return false;
   if(String(currentUser.role||'').toLowerCase()==='admin')return true;
   const ben=kullaniciAdi();
   return!!ben&&String(s?.j?.user||'').trim()===ben;
@@ -6039,12 +6123,15 @@ async function ddSevkTazeOku(akisId){
   const{data:defter,error:e1}=await sb.from('kumas_stok').select('*').in('id',defterIdler);
   if(e1)throw e1;
   if((defter||[]).some(d=>!String(d.notlar||'').includes(DD_ETIKET)||String(d.siparis_id)!==sid))throw new Error('Sevkin depo satırı beklenen kayıt değil — değiştirilmedi');
+  /* Boyahane satırı (teslim / iade) tabletten değişmez — güncel defter satırının notuyla sorulur (Düzenle ve Sil ikisi de buradan geçer) */
+  if((defter||[]).some(d=>ortakBoyaSatiriMi(d.notlar)))throw new Error('Bu depo satırı bir Boyahane işlemi — yalnız ana programın Boyahane ekranından düzeltilir');
   return{akis,j,sid,ki,t,defterIdler,defter:defter||[]};
 }
 /** Sevkten sonra bu kaleme (kumaş planında o kumaşın kalemlerine) girilen kesim adedi — kesilmiş mal geri alınmaz. */
 async function ddSevkSonrasiKesim(sid,ki,t){
   const sip=(_tumSiparisler.length?_tumSiparisler:siparisler).find(x=>String(x.id)===sid)||{id:sid,cins:'[]'};
   await getKdBatch([sid],'KD_URUN_AGACI');
+  await kumasTarakHazirla();
   const kumas=tzKalemKumasi(sip,ki);
   const kalemler=kumas?kumas.kalemler:[ki];
   const{data,error}=await sb.from('konf_kesim_yikama').select('id,kalem_idx,kesilen_adet,kesim_ts,created_at,kaynak,aktif')
@@ -6307,8 +6394,8 @@ window.kioskUyandi=karsilamaGoster;
    surum.json yalnız bu sayfadan YENİ damgalıysa dinlenir (zaman > PANEL_ZAMAN): html yüklenip surum.json
    unutulunca eski surum.json tableti boştayken 10 dk'da bir boşuna yeniden yüklüyordu. Aynı hedef için
    denemeler seyrekleşir (10 dk, 20, 40 … en çok 6 saat) — yeniden yükleme döngüsü üretimi durdurmasın. */
-const PANEL_SURUM='20261111-07a9f3dc';
-const PANEL_ZAMAN=1794399678;
+const PANEL_SURUM='20261118-081e1927';
+const PANEL_ZAMAN=1795003384;
 /** Hangi sayfanın açık olduğu tabletten okunabilsin (karşılama sayfasının altında). */
 function panelSurumYazisi(){
   const t=new Date(document.lastModified||'');
