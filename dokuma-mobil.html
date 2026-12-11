@@ -795,11 +795,14 @@ function ortakDepoDuzeltHesapla(giris, sevk, baslangicMs, yeni) {
  *  metre ya da kg ARTI olan satır GİRİŞtir (boyahaneden dönen ham mal — "iade"): katkısı EKSİ → sevk edilen düşer, kalan geri artar
  *  (ortakDepoKalan `mt − sevk.mt`). Değer yine mutlak; adet (cuval_sayisi) çıkışta da ARTI yazıldığından YÖN metre / kg işaretinden okunur.
  *  Bugünkü veride artı [DD_V2] satırı yok (18.11 canlı okuma) → eski sayılar değişmez. Net sevk eksiye düşebilir (iade > çıkış); kalan
- *  hesabı bunu aynen alır (SQL gibi — kırpma yalnız kalanda `greatest(0, …)`). */
+ *  hesabı bunu aynen alır (SQL gibi — kırpma yalnız kalanda `greatest(0, …)`).
+ *  BOYALI SATIR (Boyahane E3b, SQL 31/3): notunda [DD_BOYALI] olan satır ham deftere GİRMEZ — boyalı kumaş ayrı kovada (ortakDepoBoyaliTopla).
+ *  Notlar seçilmeden okuyan sorgu aynı süzgeci sunucuda koyar (not like %[DD_BOYALI]%); notsuz satır bugünkü gibi sayılır. */
 function ortakDepoDefterTopla(rows) {
     const m = new Map();
     (rows || []).forEach((r) => {
         if (!r) return;
+        if (r.notlar != null && String(r.notlar).indexOf(ortakDepoBoyaliEtiket()) >= 0) return;   /* boyalı satır ham defterde değil */
         const ki = parseInt(r.kalem_idx, 10);
         if (r.siparis_id == null || !Number.isFinite(ki)) return;
         const k = String(r.siparis_id) + '|' + ki;
@@ -810,6 +813,76 @@ function ortakDepoDefterTopla(rows) {
         t.kg += isaret * Math.abs(kgV);
         t.ad += isaret * Math.abs(parseInt(r.cuval_sayisi, 10) || 0);
         m.set(k, t);
+    });
+    return m;
+}
+
+/* ── Dokuma Depo boyalı kumaş (Boyahane E3b, 10.12.2026) ─────────────────
+   Boyahaneden boyalı dönen kumaş Dokuma Depo'ya ham kumaştan AYRI girer: defter satırında [DD_V2] + [DD_BOYALI] + [BOYA_IS:n] +
+   [PARTI:p] ([K2] = 2. kalite). "Boyalı kova" = sipariş + kalem + boya işi + parti + kalite. SQL v_dokuma_depo_boyali (31/3) AYNI kural. */
+
+/** Boyalı depo satırı etiketi. */
+function ortakDepoBoyaliEtiket() { return '[DD_BOYALI]'; }
+
+/** Kovanın parça sırası TEK tanım (SQL kilit anahtarıyla aynı): BI<iş>|<parti>|K1 ya da K2. */
+function ortakDepoBoyaliKovaEki(isId, parti, k2) {
+    return 'BI' + (isId == null ? '' : isId) + '|' + (parti == null ? '' : parti) + '|' + (k2 ? 'K2' : 'K1');
+}
+/** Kova anahtarı — TEK tanım. */
+function ortakDepoBoyaliAnahtar(sid, ki, isId, parti, k2) {
+    return String(sid) + '|' + ki + '|' + ortakDepoBoyaliKovaEki(isId, parti, k2);
+}
+
+/** Satır notundan boyalı kova bilgisi: { isId, parti, k2 } — boyalı satır değilse null. Parti HAM okunur (düzeltme yalnız SQL kapısında). */
+function ortakDepoBoyaliOku(notlar) {
+    const s = String(notlar == null ? '' : notlar);
+    if (s.indexOf(ortakDepoBoyaliEtiket()) < 0) return null;
+    const is = /\[BOYA_IS:(\d+)\]/.exec(s), parti = /\[PARTI:([^\]]*)\]/.exec(s);
+    return { isId: is ? Number(is[1]) : null, parti: parti ? parti[1] : '', k2: s.indexOf('[K2]') >= 0 };
+}
+
+/** Boyalı satırlardan kova toplamları: Map(anahtar → { sid, ki, isId, parti, k2, giren{mt,kg,top}, cikan{…}, kalan{…}, son, firma, renk }).
+ *  Satır: { id, siparis_id, kalem_idx, miktar_mt, miktar_kg, top_sayisi, notlar, firma, kumas_rengi, created_at }.
+ *  Yön metre / kg işaretinden (artı = GİRİŞ). kalan HAM (eksi olabilir; yalnız gösterimde 0'a kırpılır).
+ *  firma / renk / son = kovanın en son satırından (created_at, eşitse id). */
+function ortakDepoBoyaliTopla(rows) {
+    const m = new Map();
+    const boyahaneli = new Set();
+    const y3 = (v) => Math.round(v * 1000) / 1000;
+    const sirali = (rows || []).filter(Boolean).sort((a, b) => {
+        const x = String(a.created_at || ''), y = String(b.created_at || '');
+        if (x !== y) return x < y ? -1 : 1;
+        const i = String(a.id || ''), j = String(b.id || '');
+        return i < j ? -1 : (i > j ? 1 : 0);
+    });
+    sirali.forEach((r) => {
+        const boya = ortakDepoBoyaliOku(r.notlar);
+        if (!boya || String(r.notlar).indexOf(ortakDepoSevkEtiket()) < 0) return;
+        const ki = parseInt(r.kalem_idx, 10);
+        if (r.siparis_id == null || !Number.isFinite(ki)) return;
+        const k = ortakDepoBoyaliAnahtar(r.siparis_id, ki, boya.isId, boya.parti, boya.k2);
+        let t = m.get(k);
+        if (!t) {
+            m.set(k, t = { sid: String(r.siparis_id), ki, isId: boya.isId, parti: boya.parti, k2: boya.k2,
+                giren: { mt: 0, kg: 0, top: 0 }, cikan: { mt: 0, kg: 0, top: 0 }, kalan: { mt: 0, kg: 0, top: 0 }, son: '', firma: null, renk: null });
+        }
+        const mt = parseFloat(r.miktar_mt) || 0, kg = parseFloat(r.miktar_kg) || 0;
+        const taraf = (mt > 0 || kg > 0) ? t.giren : t.cikan;
+        taraf.mt = y3(taraf.mt + Math.abs(mt));
+        taraf.kg = y3(taraf.kg + Math.abs(kg));
+        taraf.top += Math.abs(parseInt(r.top_sayisi, 10) || 0);
+        t.son = r.created_at || t.son;
+        /* firma / renk boyahanenin yazdığı satırların (dönüş / tamir: [BOYA_HAREKET:]) en sonuncusundan, öyle satır yoksa en son satırdan —
+           sevk satırının firma kolonu müşteridir, kovaya geçmez (SQL v_dokuma_depo_boyali ile aynı) */
+        const boyahane = String(r.notlar).indexOf('[BOYA_HAREKET:') >= 0;
+        if (boyahane || !boyahaneli.has(k)) {
+            t.firma = r.firma == null ? null : r.firma;
+            t.renk = r.kumas_rengi == null ? null : r.kumas_rengi;
+        }
+        if (boyahane) boyahaneli.add(k);
+    });
+    m.forEach((t) => {
+        t.kalan = { mt: y3(t.giren.mt - t.cikan.mt), kg: y3(t.giren.kg - t.cikan.kg), top: t.giren.top - t.cikan.top };
     });
     return m;
 }
@@ -960,18 +1033,51 @@ function ortakKesimOnuHesapla(sevkler, kesimler, kumasKalemleri) {
  *  SAYILMAYAN satırda null: Dokuma Depo sevki değil (pipeline), geçici sıfırlanmış, kalemi yok, başlangıç gününden eski.
  *  Dönen: { ki, t, ad, mt, kg, kes, kapali } — t milisaniye (notun ts'i, yoksa created_at), kes = satıra eskiden
  *  işlenmiş kesilen adet, kapali = "✓ Bitti" işareti (kesim_onu_kapali nesnesi) ya da null.
+ *  Boyalı sevk (E3b): notta varsa ek alanlar parti, boyaFirma, k2 (2. kalite) — hesaba girmez, yalnız yazıda.
  *  Kapalı satır bekleyen hesabına GİRMEZ: çağıran onu ortakKesimOnuHesapla'ya vermez, "Kapatılanlar" listesinde tutar. */
 function ortakKesimOnuSevkOku(j, olusturma) {
     if (!j || j.pipeline !== ortakKesimOnuPipeline() || j.gecici_kesim_onu_sifir) return null;
     const ki = parseInt(j.kalem_idx, 10);
     const t = Date.parse(j.ts || olusturma || '') || 0;
     if (!Number.isFinite(ki) || ki < 0 || t < ortakKesimOnuBaslangicMs()) return null;
-    return {
+    const s = {
         ki, t,
         ad: parseInt(j.adet || 0, 10) || 0, mt: parseFloat(j.mt) || 0, kg: parseFloat(j.kg) || 0,
         kes: parseInt(j.kesilen_adet || 0, 10) || 0,
         kapali: j.kesim_onu_kapali || null
     };
+    if (j.parti) s.parti = String(j.parti);
+    if (j.boya_firma) s.boyaFirma = String(j.boya_firma);
+    if (String(j.kalite || '') === '2') s.k2 = true;
+    return s;
+}
+
+/** Kesim önü satırının boyalı yazısı (E3b G1): açık sevklerin boyahanesi ve partileri — "🎨 FIRMA · parti P-12, P-13"; boyalı sevk yoksa ''.
+ *  g = ortakKesimOnuHesapla satırı (g.sevkler). */
+function ortakKesimOnuParti(g) {
+    const firmalar = [], partiler = [];
+    let ikinci = false, boyali = false;
+    ((g && g.sevkler) || []).forEach((s) => {
+        if (!s || !(s.parti || s.boyaFirma || s.k2)) return;
+        boyali = true;
+        if (s.boyaFirma && !firmalar.includes(s.boyaFirma)) firmalar.push(s.boyaFirma);
+        if (s.parti) {
+            const p = s.parti + (s.k2 ? ' (2. kalite)' : '');
+            if (!partiler.includes(p)) partiler.push(p);
+        } else if (s.k2) ikinci = true;
+    });
+    if (!boyali) return '';
+    return '🎨 ' + [firmalar.join(', '), partiler.length ? 'parti ' + partiler.join(', ') : '', ikinci ? '2. kalite' : ''].filter(Boolean).join(' · ');
+}
+
+/** İkinci parti uyarısı (E3b G2): kalemin açık Kesim önü sevklerinde, gönderilenden FARKLI partiler (yoksa boş liste). */
+function ortakKesimOnuPartiFarki(acikSevkler, parti) {
+    const p = String(parti == null ? '' : parti), fark = [];
+    (acikSevkler || []).forEach((s) => {
+        if (!s || !s.parti || s.kapali) return;
+        if (String(s.parti) !== p && !fark.includes(String(s.parti))) fark.push(String(s.parti));
+    });
+    return fark;
 }
 
 /** Kesim satırı (konf_kesim_yikama) kesim girişi sayılır mı: iptal (aktif=false), Devir ve kesimsiz yıkama SAYILMAZ. */
@@ -1043,6 +1149,150 @@ function ortakYikamaKalemPaylari(satirlar, kapatmalar) {
     });
     dus('gidecek', havuz, 'kapali');
     return p;
+}
+
+/* ── Yıkama fişi düzeltme (27.11.2026) ──────────────────────────────────
+   Kullanıcı 27.11: "fişi düzenlediğimizde düzenlenen sayı doğru yazılıyor ama fişteki her şey yeniden kayıt yapılıyor,
+   her şey x2". Konfeksiyon Panel düzeltmesi fişin BÜTÜN satırlarını geri alıp yeniden dağıtıyordu; bayat fişle (kayıt
+   sürerken ikinci dokunuş, eski liste) çalışınca geri alma 0'da kesiliyor, dağıtım yeniden ekliyordu (YF-20261126-11:
+   5 kalemde +44 ad). Ana program (04 konfYikamaFisDuzeltUygula) ve Konfeksiyon Panel (veriGirisiFisKaydet) AYNI planı
+   kullanır: yalnız adedi DEĞİŞEN satır işlenir, fark kadar; sınırlar ortakYikamaKalemPaylari'ndan. Yazma platformda. */
+
+/** Fiş satırının kesim / yıkama payları [{ id (metin), pay, kesimsiz? }] (pay > 0). Eski tek satırlı fişte (satırda `ky`
+ *  yok) fişin ky_deltalar'ı o satırındır; çok satırlı eski fişte hangi pay hangi satırın bilinmez → null (adet değişmez). */
+function ortakYikamaFisSatirKy(fis, si) {
+    const n = (v) => parseInt(v, 10) || 0;
+    const satirlar = Array.isArray(fis && fis.satirlar) ? fis.satirlar : [];
+    const s = satirlar[si];
+    const cevir = (liste) => liste.map((d) => Object.assign({}, d, { id: String(d.id), pay: n(d.pay) })).filter((d) => d.pay > 0);
+    if (s && Array.isArray(s.ky)) return cevir(s.ky);
+    if (satirlar.length === 1 && Array.isArray(fis && fis.ky_deltalar) && fis.ky_deltalar.length) return cevir(fis.ky_deltalar);
+    return null;
+}
+
+/** Artışın alınabileceği kesim satırları (id, sırayla): önce satırın kendi payları, sonra kalemin yıkama satırları eskiden
+ *  yeniye. paylar: Map(id → ortakYikamaKalemPaylari satırı); kySatirlari: platformun kesim / yıkama satırları
+ *  ({ id, siparis_id, kalem_idx, kaynak }). */
+function ortakYikamaFisAdaylari(satir, ky, paylar, kySatirlari) {
+    const liste = kySatirlari || [];
+    const ilk = ky && ky.length ? (liste.find((r) => String(r.id) === String(ky[0].id)) || null) : null;
+    const sid = String((satir && satir.siparis_id) || (ilk && ilk.siparis_id) || '');
+    const kiS = parseInt(satir && satir.kalem_idx, 10);
+    const ki = Number.isFinite(kiS) ? kiS : parseInt(ilk && ilk.kalem_idx, 10);
+    const kalem = (sid && Number.isFinite(ki))
+        ? liste.filter((r) => String(r.siparis_id) === sid && Number(r.kalem_idx) === ki && paylar.has(String(r.id)))
+            .map((r) => String(r.id))
+            .sort((a, b) => (paylar.get(a).ts - paylar.get(b).ts))
+        : [];
+    return [...new Set([...(ky || []).map((d) => String(d.id)), ...kalem])];
+}
+
+/** YAZMAZ. fis: fişin notu (satirlar, ky_deltalar); istenenler: satır sırasıyla yeni adet (null / undefined = değişmez).
+ *  Azaltma yalnız hâlâ YIKAMADA olan maldan (en son paydan); artış yalnız aynı kalemin YIKAMAYA HAZIR malından, yetmezse
+ *  satırın kesimsiz payına (sınırsız). → { islemler: [{ si, id, delta }], hatalar: [metin] } — değişmeyen satır HİÇ işlenmez. */
+function ortakYikamaFisDuzeltPlan(fis, istenenler, paylar, kySatirlari) {
+    const n = (v) => parseInt(v, 10) || 0;
+    const satirlar = Array.isArray(fis && fis.satirlar) ? fis.satirlar : [];
+    const bul = (id) => (kySatirlari || []).find((r) => String(r.id) === String(id)) || null;
+    const yikamada = new Map(), hazir = new Map();
+    paylar.forEach((p, id) => { yikamada.set(id, n(p.yikamada)); hazir.set(id, n(p.gidecek)); });
+    const islemler = [], hatalar = [];
+    satirlar.forEach((s, si) => {
+        const eski = n(s.adet);
+        const ham = istenenler ? istenenler[si] : null;
+        const istenen = ham == null ? eski : Math.max(0, n(ham));
+        if (istenen === eski) return;
+        const etiket = [s.siparis_sno, s.desen, s.renk, s.ebat].filter(Boolean).join(' · ') || `${si + 1}. satır`;
+        const ky = ortakYikamaFisSatirKy(fis, si);
+        if (!ky) { hatalar.push(`${etiket}: eski biçimde kaydedilmiş fiş satırı — adedi değiştirilemez (yalnız firma / irsaliye).`); return; }
+        if (!ky.some((d) => paylar.has(d.id))) { hatalar.push(`${etiket}: kesim kaydı bulunamadı ya da sipariş kapanmış — adedi değiştirilemez.`); return; }
+        if (istenen < eski) {
+            let dus = eski - istenen;
+            for (let i = ky.length - 1; i >= 0 && dus > 0; i--) {   /* en son eklenen paydan başla */
+                const d = ky[i];
+                const al = Math.min(d.pay, yikamada.get(d.id) || 0, dus);
+                if (al <= 0) continue;
+                dus -= al;
+                yikamada.set(d.id, (yikamada.get(d.id) || 0) - al);
+                hazir.set(d.id, (hazir.get(d.id) || 0) + al);
+                islemler.push({ si, id: d.id, delta: -al });
+            }
+            if (dus > 0) hatalar.push(`${etiket}: en az ${istenen + dus} ad olabilir — bu kadarı yıkamadan gelmiş (kaliteye geçmiş), geri alınamaz.`);
+        } else {
+            let ekle = istenen - eski;
+            for (const id of ortakYikamaFisAdaylari(s, ky, paylar, kySatirlari)) {
+                if (ekle <= 0) break;
+                const al = Math.min(hazir.get(id) || 0, ekle);
+                if (al <= 0) continue;
+                ekle -= al;
+                hazir.set(id, (hazir.get(id) || 0) - al);
+                yikamada.set(id, (yikamada.get(id) || 0) + al);
+                islemler.push({ si, id, delta: al });
+            }
+            /* Kesimsiz gönderilmiş satır (kesim kaydı yokken yıkamaya gönderim): hazır mal yetmezse artış satırın
+               kesimsiz payına yazılır (sınırı yok, kesim kaydı yok). Kesimsiz payı olmayan satırda artış hazırla sınırlı. */
+            const kesimsiz = ekle > 0 ? ky.find((d) => d.kesimsiz || ortakKesimKesimsizMi((bul(d.id) || {}).kaynak)) : null;
+            if (kesimsiz) {
+                yikamada.set(kesimsiz.id, (yikamada.get(kesimsiz.id) || 0) + ekle);
+                islemler.push({ si, id: kesimsiz.id, delta: ekle });
+                ekle = 0;
+            }
+            if (ekle > 0) hatalar.push(`${etiket}: en çok ${istenen - ekle} ad olabilir — bu üründen yıkamaya hazır mal bu kadar.`);
+        }
+    });
+    return { islemler, hatalar };
+}
+
+/** Kesim / yıkama satırının durumu (sayaçlardan). */
+function ortakYikamaSatirDurum(kes, sevk, gel) {
+    const k = parseInt(kes, 10) || 0, s = parseInt(sevk, 10) || 0, g = parseInt(gel, 10) || 0;
+    return s <= 0 ? 'YIKAMA_BEKLIYOR' : (g >= s ? 'KALITE_BEKLIYOR' : (k > 0 && s < k ? 'YIKAMA_KISMEN' : 'YIKAMADA'));
+}
+
+/** Fiş düzeltmesinin bir kesim / yıkama satırına yazacağı yama — sayaçlar TAZE satırdan (yazmadan hemen önce yeniden
+ *  denetlenir). → { yama: { yikama_sevk_adet, durum } } ya da { hata: metin }. */
+function ortakYikamaFisSayacYama(satir, delta) {
+    const n = (v) => parseInt(v, 10) || 0;
+    const kes = n(satir && satir.kesilen_adet), sevk = n(satir && satir.yikama_sevk_adet), gel = n(satir && satir.yikama_gelen_adet);
+    const d = n(delta);
+    const yeniSevk = sevk + d;
+    if (yeniSevk < 0) return { hata: 'Yıkama sayısı eksiye düşerdi — kayıt başka yerden değişmiş, listeyi yenileyin.' };
+    if (d < 0 && yeniSevk < gel) return { hata: `Bu kayıttan ${gel} ad yıkamadan gelmiş — yıkamaya giden bunun altına inemez (başka cihazdan giriş yapılmış olabilir).` };
+    if (d > 0 && kes > 0 && yeniSevk > kes) return { hata: `En fazla ${Math.max(0, kes - sevk)} ad eklenebilir (başka cihazdan sevk yapılmış).` };
+    return { yama: { yikama_sevk_adet: yeniSevk, durum: ortakYikamaSatirDurum(kes, yeniSevk, gel) } };
+}
+
+/** Düzeltmeden sonra fişin notu: yalnız GERÇEKTE yazılan farklar (yapilan: [{ si, id, delta }]) işlenir, öbür satırlar
+ *  aynen kalır; hiç satır kalmazsa fiş iptal (satırlar durur — ne geri alındığı görünsün).
+ *  bilgi: { firma, irsaliye, ts, user, kayit (duzeltmeler listesine eklenecek nesne; yeni_toplam buraya yazılır) }
+ *  → { not, toplam, iptal } */
+function ortakYikamaFisYeniHali(fis, yapilan, bilgi) {
+    const n = (v) => parseInt(v, 10) || 0;
+    const b = bilgi || {};
+    const satirlar = Array.isArray(fis && fis.satirlar) ? fis.satirlar : [];
+    const son = [];
+    satirlar.forEach((s, si) => {
+        const deltalar = (yapilan || []).filter((x) => x.si === si);
+        if (!deltalar.length) { son.push(s); return; }
+        const m = new Map((ortakYikamaFisSatirKy(fis, si) || []).map((d) => [d.id, Object.assign({}, d)]));
+        deltalar.forEach((x) => {
+            const id = String(x.id);
+            const d = m.get(id) || { id, pay: 0 };
+            d.pay += n(x.delta);
+            m.set(id, d);
+        });
+        const ky = [...m.values()].filter((d) => d.pay > 0);
+        const adet = n(s.adet) + deltalar.reduce((t, x) => t + n(x.delta), 0);
+        if (adet > 0) son.push(Object.assign({}, s, { adet, ky }));
+    });
+    const toplam = son.reduce((t, s) => t + n(s.adet), 0);
+    const kayit = b.kayit ? Object.assign({}, b.kayit, { yeni_toplam: toplam }) : null;
+    const duzeltmeler = (Array.isArray(fis && fis.duzeltmeler) ? fis.duzeltmeler : []).concat(kayit ? [kayit] : []);
+    const not = son.length
+        ? Object.assign({}, fis, { fis_firma: b.firma, fis_irsaliye: b.irsaliye, toplam_ad: toplam, kalem_say: son.length,
+            satirlar: son, ky_deltalar: son.flatMap((s) => (Array.isArray(s.ky) ? s.ky : [])), duzeltmeler })
+        : Object.assign({}, fis, { iptal: true, iptal_ts: b.ts, iptal_user: b.user, duzeltmeler });
+    return { not, toplam, iptal: !son.length };
 }
 
 /* ── Kumaş planı ─────────────────────────────────────────────────────── */
@@ -2786,7 +3036,7 @@ async function tazeIzleTick(){
     if(akis&&!tazeDamgaAyni(_tazeIz,akis))await tazeKdDegisti(akis);
     if(defter&&!tazeDamgaAyni(_tazeDefterIz,defter)){
       /* sevk defteri küçük: değişince tamamı okunur (sekme yeni açıldıysa da — önbellek 60 sn eski olabilir) */
-      if(_ddKd){_ddDefter=await ddDefterOku();_ddKurBekliyor=true;_tazeSevkCiz=true;}
+      if(_ddKd){[_ddDefter,_ddBoyali]=await Promise.all([ddDefterOku(),ddBoyaliOku()]);_ddKurBekliyor=true;_tazeSevkCiz=true;}
       _tazeDefterIz=defter;
     }
     await tazeKaplariOku();
@@ -2869,7 +3119,7 @@ async function tazeListeleriCiz(){
     _vgCache=l;_vgKurBekliyor=false;vgListeCiz();
   }else if(t==='depo'){
     if(!(_ddKurBekliyor||_ddOkuBekliyor||_tazeSevkCiz)||tazeListeMesgul())return;
-    if(_ddOkuBekliyor){const h=await ddHamOku();_ddKd=h.kd;_ddDefter=h.defter;_ddCacheTs=Date.now();_ddOkuBekliyor=false;_ddKurBekliyor=true;}
+    if(_ddOkuBekliyor){const h=await ddHamOku();_ddKd=h.kd;_ddDefter=h.defter;_ddBoyali=h.boyali;_ddCacheTs=Date.now();_ddOkuBekliyor=false;_ddKurBekliyor=true;}
     if(_ddKurBekliyor&&_ddKd){
       const l=await ddListeKur();
       if(aktifTabId()!=='depo'||tazeListeMesgul())return;
@@ -4642,6 +4892,7 @@ const DD_PIPELINE=ortakKesimOnuPipeline();
 const DD_LIMIT_ADIM=60;
 let _ddCache=null,_ddCacheTs=0,_ddArama='',_ddYukleniyor=null,_ddLimit=DD_LIMIT_ADIM,_ddAramaZaman=null;
 let _ddKd=null,_ddDefter=null,_ddKurBekliyor=false,_ddOkuBekliyor=false;   /* ham veri + kendiliğinden tazeleme bayrakları */
+let _ddBoyali=new Map();const _ddBoyaIsNo=new Map();   /* E3b: boyalı kovalar (ORTAK ortakDepoBoyaliTopla) + boya işi numaraları */
 
 function ddSevkYetkili(){return!!currentUser;}
 /** Ana programdaki dtDokumaDepoTarihParse ile aynı: "12.10.2026 09:30:00" ya da ISO. */
@@ -4654,16 +4905,58 @@ function ddKalan(giris,sv){return ortakDepoKalan(giris,sv,DD_BASLANGIC.getTime()
 /** Sevk defteri: siparis|kalem → sevk edilen {mt,kg,ad}. filtre verilirse yalnız o kalem. */
 async function ddDefterOku(filtre){
   const{data,error}=await tumSatirlariCek(()=>{
-    let q=sb.from('kumas_stok').select('id,siparis_id,kalem_idx,miktar_mt,miktar_kg,cuval_sayisi').like('notlar','%'+DD_ETIKET+'%');
+    let q=sb.from('kumas_stok').select('id,siparis_id,kalem_idx,miktar_mt,miktar_kg,cuval_sayisi').like('notlar','%'+DD_ETIKET+'%')
+      .not('notlar','like','%'+ortakDepoBoyaliEtiket()+'%');   /* E3b (O7): boyalı kumaş ham kalanda değil, kendi kovasında */
     if(filtre)q=q.eq('siparis_id',coerceSiparisIdForDb(filtre.sid)).eq('kalem_idx',filtre.ki);
     return q.order('id',{ascending:true});
   });
   if(error)throw error;
   return ortakDepoDefterTopla(data);   /* ORTAK kural — ana program aynı fonksiyonu çağırır */
 }
+/** E3b: boyalı satırlar → kova toplamları (ORTAK kural; SQL v_dokuma_depo_boyali aynı). filtre verilirse yalnız o kalem. */
+async function ddBoyaliOku(filtre){
+  const{data,error}=await tumSatirlariCek(()=>{
+    let q=sb.from('kumas_stok').select('id,siparis_id,kalem_idx,miktar_mt,miktar_kg,cuval_sayisi,top_sayisi,notlar,firma,kumas_rengi,created_at')
+      .like('notlar','%'+ortakDepoBoyaliEtiket()+'%');
+    if(filtre)q=q.eq('siparis_id',coerceSiparisIdForDb(filtre.sid)).eq('kalem_idx',filtre.ki);
+    return q.order('id',{ascending:true});
+  });
+  if(error)throw error;
+  const m=ortakDepoBoyaliTopla(data);
+  await ddBoyaIsNoOku(m);
+  return m;
+}
+async function ddBoyaIsNoOku(kovalar){
+  const ids=[...new Set([...kovalar.values()].map(t=>t.isId).filter(x=>x!=null&&!_ddBoyaIsNo.has(x)))];
+  if(!ids.length)return;
+  try{const{data}=await sb.from('boya_is').select('id,no').in('id',ids);(data||[]).forEach(x=>_ddBoyaIsNo.set(Number(x.id),x.no));}catch(e){}
+}
+/** Kovanın kısa, onclick / id içinde güvenli anahtarı (parti serbest metin). */
+function ddKovaKisa(t){
+  const a=ortakDepoBoyaliAnahtar(t.sid,t.ki,t.isId,t.parti,t.k2);
+  let h=2166136261;for(let i=0;i<a.length;i++){h^=a.charCodeAt(i);h=Math.imul(h,16777619)>>>0;}
+  return h.toString(36);
+}
+function ddRid(r){return r.sid+'-'+r.ki+(r.bh?'-b'+r.bh:'');}
+function ddIsAdi(isId){return _ddBoyaIsNo.get(isId)||(isId==null?'':'iş #'+isId);}
+function ddBoyaMetni(r){
+  const b=r.boya;
+  return['🎨 boyalı',b.renk,b.parti?'parti '+b.parti:'',ddIsAdi(b.isId),b.boyahane,b.k2?'2. kalite':''].filter(Boolean).join(' · ');
+}
+/** O12 (G2): kalemin Kesim önünde açık sevklerinde FARKLI parti var mı (okunamazsa sormadan sürer). */
+async function ddPartiFarki(sid,ki,parti){
+  try{
+    const{data,error}=await sb.from('siparis_akis').select('notlar,created_at').eq('islem','KUMAS_GELIS')
+      .eq('siparis_id',coerceSiparisIdForDb(sid)).like('notlar','%'+DD_PIPELINE+'%');
+    if(error)throw error;
+    const acik=(data||[]).map(r=>{let j=null;try{j=JSON.parse(r.notlar||'{}');}catch(e){}return j&&ortakKesimOnuSevkOku(j,r.created_at);})
+      .filter(x=>x&&!x.kapali&&x.ki===ki);
+    return ortakKesimOnuPartiFarki(acik,parti);
+  }catch(e){showToast('Kesim önündeki açık partiler okunamadı — sevk sorulmadan yazılıyor.',3600);return[];}
+}
 async function ddYukle(){
   const h=await ddHamOku();
-  _ddKd=h.kd;_ddDefter=h.defter;
+  _ddKd=h.kd;_ddDefter=h.defter;_ddBoyali=h.boyali;
   _ddKurBekliyor=false;_ddOkuBekliyor=false;
   _ddCache=await ddListeKur();
   _ddCacheTs=Date.now();
@@ -4671,17 +4964,18 @@ async function ddYukle(){
 /** Deponun ham verisi: bütün dokuma kapları (sipariş → kap) + sevk defteri. Kendiliğinden tazeleme yalnız değişen
     siparişin kabını / defteri yeniler (tazeKaplariOku, tazeIzleTick); liste ddListeKur ile yeniden kurulur. */
 async function ddHamOku(){
-  const[kdRes,defter]=await Promise.all([
+  const[kdRes,defter,boyali]=await Promise.all([
     tumSatirlariCek(()=>sb.from('siparis_akis').select('id,siparis_id,kalem_ad,notlar,created_at')
       .eq('islem',KD_TIP).order('created_at',{ascending:false}).order('id',{ascending:false})),
-    ddDefterOku()
+    ddDefterOku(),
+    ddBoyaliOku()
   ]);
   if(kdRes.error)throw kdRes.error;
   const grup=new Map();
   (kdRes.data||[]).forEach(r=>{const k=String(r.siparis_id||'');if(!k)return;if(!grup.has(k))grup.set(k,[]);grup.get(k).push(r);});
   const kd=new Map();
   grup.forEach((rows,sid)=>kd.set(sid,kdSatirlardanSec(rows)));
-  return{kd,defter};
+  return{kd,defter,boyali};
 }
 /** Ham veriden depo listesi. _ddCache'i çağıran atar: ekrandaki listeyle AYNI anda değişmeli (sevk formu satırı
     _ddCache'te arar). Önbellek yaşı (_ddCacheTs) yalnız tam okumada yenilenir. */
@@ -4696,6 +4990,13 @@ async function ddListeKur(){
       if(kal)ham.push({sid,ki,...kal});
     });
   });
+  /* E3b: boyalı kova başına bir satır — metre / kg, adet yok; kalanı olmayan listede yok */
+  (_ddBoyali||new Map()).forEach(t=>{
+    const mt=Math.max(0,t.kalan.mt),kg=Math.max(0,t.kalan.kg);
+    if(!(mt>0.0005||kg>0.0005))return;
+    ham.push({sid:String(t.sid),ki:t.ki,mt,kg,ad:0,son:new Date(t.son||Date.now()),bh:ddKovaKisa(t),
+      boya:{isId:t.isId,parti:t.parti,k2:t.k2,boyahane:t.firma||'',renk:t.renk||''}});
+  });
   /* Kumaş planı adları için ürün ağaçları — 60'arlık parçalar (sunucu tek istekte 1000 satır verir) */
   const sids=[...new Set(ham.map(h=>h.sid))];
   const parca=[];for(let i=0;i<sids.length;i+=60)parca.push(sids.slice(i,i+60));
@@ -4707,10 +5008,10 @@ async function ddListeKur(){
     const kalem=parseKalemler(sip)[h.ki]||{};
     const kumas=tzKalemKumasi(sip,h.ki);
     return{...h,sip,kalem,kumas,sno:sip.sno||('#'+h.sid),firma:sip.firma||sip.musteri||'—',
-      etiket:kumas?kumas.ad+' · HAM':kalemEtiket(kalem,h.ki),
+      etiket:kumas?kumas.ad+(h.boya?'':' · HAM'):kalemEtiket(kalem,h.ki),
       /* tip / tip3 = sevkte istenen kutular, dokuma girişiyle aynı (MT + ek birim dahil) — girilen kg / adet sevkte de
          düşülmezse metre bittiği hâlde "kg kaldı" diye depoda kalırdı. Konfeksiyon'a giden miktar ise sipariş biriminde (tip0). */
-      tip:kumas?'MT':girisIkinciTip(kalem),tip3:kumas?'':girisUcuncuTip(kalem),kapali:siparisKapaliMi(sip.durum)};
+      tip:h.boya?'KG':(kumas?'MT':girisIkinciTip(kalem)),tip3:h.boya||kumas?'':girisUcuncuTip(kalem),kapali:siparisKapaliMi(sip.durum)};   /* E3b: boyalıda metre + (isteğe bağlı) kg */
   });
 }
 function ddMiktarMetin(r){
@@ -4720,7 +5021,7 @@ function ddMiktarMetin(r){
   if(r.tip3==='ADET'&&r.ad)p.push(fmt(r.ad,0)+' ad');
   return p.join(' · ');
 }
-function ddSatirBul(sid,ki){return(_ddCache||[]).find(r=>String(r.sid)===String(sid)&&r.ki===ki)||null;}
+function ddSatirBul(sid,ki,bh){return(_ddCache||[]).find(r=>String(r.sid)===String(sid)&&r.ki===ki&&(r.bh||'')===(bh||''))||null;}
 async function ddRender(force){
   const host=document.getElementById('dd-liste-area');
   if(!host)return;
@@ -4750,7 +5051,7 @@ function ddListeCiz(){
   if(!host||!_ddCache)return;
   const parcalar=normText(_ddArama).split(' ').filter(Boolean);
   const l=parcalar.length?_ddCache.filter(r=>{
-    const h=normText([r.sno,r.firma,r.etiket,r.kalem.kod,r.kalem.desen,r.kalem.renk].join(' '));
+    const h=normText([r.sno,r.firma,r.etiket,r.kalem.kod,r.kalem.desen,r.kalem.renk,r.boya?ddBoyaMetni(r):''].join(' '));
     return parcalar.every(p=>h.includes(p));
   }):_ddCache;
   const t=l.reduce((a,r)=>({mt:a.mt+r.mt,ad:a.ad+(r.tip==='ADET'||r.tip3==='ADET'?r.ad:0),kg:a.kg+(r.tip==='KG'?r.kg:0)}),{mt:0,ad:0,kg:0});
@@ -4760,7 +5061,7 @@ function ddListeCiz(){
   if(!l.length){host.innerHTML=`<div class="empty"><div class="icon">📭</div>${parcalar.length?'Aramaya uyan mal yok.':'Depoda sevk bekleyen mal yok.'}</div>`;return;}
   const g=new Map();
   l.forEach(r=>{if(!g.has(r.sid))g.set(r.sid,[]);g.get(r.sid).push(r);});
-  const gruplar=[...g.values()].map(rs=>({rs:rs.sort((a,b)=>a.ki-b.ki),son:Math.max(...rs.map(r=>r.son.getTime()))}))
+  const gruplar=[...g.values()].map(rs=>({rs:rs.sort((a,b)=>a.ki-b.ki||(a.boya?1:0)-(b.boya?1:0)),son:Math.max(...rs.map(r=>r.son.getTime()))}))
     .sort((a,b)=>b.son-a.son);
   const yetkili=ddSevkYetkili();
   const html=gruplar.slice(0,_ddLimit).map(gr=>{
@@ -4772,18 +5073,20 @@ function ddListeCiz(){
   const kalan=gruplar.length-_ddLimit;
   host.innerHTML=html+(kalan>0?`<button type="button" class="dd-daha" onclick="_ddLimit+=DD_LIMIT_ADIM;ddListeCiz()">${kalan} sipariş daha göster</button>`:'');
 }
+function ddKalemArg(r){return `'${esc(String(r.sid))}',${r.ki}${r.bh?`,'${r.bh}'`:''}`;}
 function ddKalemHtml(r,yetkili){
-  const rid=r.sid+'-'+r.ki;
+  const rid=ddRid(r);
   return `<div class="dd-kalem" id="dd-${rid}">
     <div class="dd-satir"><div class="dd-ad">${esc(r.etiket)}</div><div class="dd-mik" id="dd-mik-${rid}">${ddMiktarMetin(r)}</div></div>
-    <div class="dd-alt"><span>son giriş ${r.son.toLocaleDateString('tr-TR')}</span>
-      ${yetkili?`<button type="button" class="dd-sevk-btn" onclick="ddSevkAc('${esc(String(r.sid))}',${r.ki})">🚚 Sevk et</button>`:''}</div>
+    ${r.boya?`<div style="font-size:11px;font-weight:700;color:var(--accent2);margin-top:2px">${esc(ddBoyaMetni(r))}</div>`:''}
+    <div class="dd-alt"><span>${r.boya?'son boyahane hareketi':'son giriş'} ${r.son.toLocaleDateString('tr-TR')}</span>
+      ${yetkili?`<button type="button" class="dd-sevk-btn" onclick="ddSevkAc(${ddKalemArg(r)})">🚚 Sevk et</button>`:''}</div>
     <div id="dd-form-${rid}"></div>
   </div>`;
 }
-function ddSevkAc(sid,ki){
-  const r=ddSatirBul(sid,ki);if(!r)return;
-  const rid=sid+'-'+ki;
+function ddSevkAc(sid,ki,bh){
+  const r=ddSatirBul(sid,ki,bh);if(!r)return;
+  const rid=ddRid(r);
   const el=document.getElementById('dd-form-'+rid);if(!el)return;
   if(el.innerHTML){el.innerHTML='';return;}
   document.querySelectorAll('[id^="dd-form-"]').forEach(x=>{x.innerHTML='';});
@@ -4792,21 +5095,23 @@ function ddSevkAc(sid,ki){
     <div class="dd-form-bas">→ <strong>Konfeksiyon</strong>'a sevk · depoda ${ddMiktarMetin(r)}</div>
     <div class="gk-form${r.tip3?' gk-uc':''}">
       <input id="dd-m-${rid}" class="gk-inp" type="text" inputmode="decimal" enterkeyhint="done" placeholder="metre (m)" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-      ${r.tip==='MT'?'':`<input id="dd-i-${rid}" class="gk-inp" type="text" inputmode="decimal" enterkeyhint="done" placeholder="${ph}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">`}
+      ${r.tip==='MT'?'':`<input id="dd-i-${rid}" class="gk-inp" type="text" inputmode="decimal" enterkeyhint="done" placeholder="${r.boya?'kg (boş olabilir)':ph}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">`}
       ${r.tip3?`<input id="dd-u-${rid}" class="gk-inp" type="text" inputmode="decimal" enterkeyhint="done" placeholder="adet" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">`:''}
-      <button type="button" class="gk-btn" id="dd-btn-${rid}" onclick="ddSevkKaydet('${esc(String(sid))}',${ki})">Sevk et</button>
+      <button type="button" class="gk-btn" id="dd-btn-${rid}" onclick="ddSevkKaydet(${ddKalemArgKaydet(r)})">Sevk et</button>
     </div>
     <div id="dd-durum-${rid}"></div>
     <div class="dd-form-alt">
-      <button type="button" class="bs-btn" onclick="ddTumunuYaz('${esc(String(sid))}',${ki})">Hepsini yaz</button>
-      <button type="button" class="bs-btn" onclick="ddSevkAc('${esc(String(sid))}',${ki})">Vazgeç</button>
+      <button type="button" class="bs-btn" onclick="ddTumunuYaz(${ddKalemArg(r)})">Hepsini yaz</button>
+      <button type="button" class="bs-btn" onclick="ddSevkAc(${ddKalemArg(r)})">Vazgeç</button>
     </div>
   </div>`;
   setTimeout(()=>document.getElementById('dd-m-'+rid)?.focus(),60);
 }
-function ddTumunuYaz(sid,ki){
-  const r=ddSatirBul(sid,ki);if(!r)return;
-  const rid=sid+'-'+ki;
+/** ddSevkKaydet(sid,ki,onayli,bh) argümanları */
+function ddKalemArgKaydet(r,onayli){return `'${esc(String(r.sid))}',${r.ki}${onayli||r.bh?','+(onayli?'true':'false'):''}${r.bh?`,'${r.bh}'`:''}`;}
+function ddTumunuYaz(sid,ki,bh){
+  const r=ddSatirBul(sid,ki,bh);if(!r)return;
+  const rid=ddRid(r);
   const m=document.getElementById('dd-m-'+rid);if(m)m.value=sayiYaz(Math.round(r.mt*100)/100);
   const i=document.getElementById('dd-i-'+rid);if(i)i.value=sayiYaz(r.tip==='KG'?Math.round(r.kg*100)/100:r.ad);
   const u=document.getElementById('dd-u-'+rid);if(u)u.value=sayiYaz(r.ad);
@@ -4828,7 +5133,7 @@ function ddSevkDurum(rid,html,tur){
 }
 /* Dokuma Panel → Konfeksiyon sevkinin KUMAS_GELIS satırı (yazmaz). Deneme (defterId null — kapı defter kimliğini kendisi koyar) ve
    yazım AYNI fonksiyondan kurulur — M5b 2. sürüm tek işlem denemesi; alan sırası ve içerik bugünkü yazımla aynı. */
-function ddKumasGelisSatir({now,user,defterId,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk,sip,miktar}){
+function ddKumasGelisSatir({now,user,defterId,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk,sip,miktar,boya}){
   const N=v=>String(v||'').trim().toLocaleUpperCase('tr-TR');
   return{siparis_id:coerceSiparisIdForDb(sid),islem:'KUMAS_GELIS',kalem_ad:stokKodu||sno||'Kumaş',
     miktar:ddSevkAnaMiktar(tip0,mt,kg,ad),
@@ -4836,22 +5141,23 @@ function ddKumasGelisSatir({now,user,defterId,sid,ki,stokKodu,sno,kumasCinsi,tip
       ts:now.toISOString(),user,kaynak_id:defterId,defter_ids:defterId?[defterId]:[],stok_kodu:stokKodu,lot_no:sno,kumas_cinsi:kumasCinsi,
       kg:tip0==='KG'?kg:0,mt,adet:tip0==='ADET'?ad:0,siparis_birim:siparisKalemBirim(k0),ikinci_birim:tip0,
       renk,firma:sip.firma||'',kalem_idx:ki,kalem_renk:k0.renk||renk||'',kalem_ebat:k0.ebat||k0.olcu||'',
+      ...(boya?Object.assign({boya_is:boya.isId,parti:boya.parti,boya_firma:boya.boyahane||''},boya.k2?{kalite:'2'}:{}):{}),   /* E3b (O10): Kesim önü yazısı */
       kalem_key:[N(k0.ad||k0.kod),N(k0.renk),N(k0.ebat||k0.olcu)].join('|'),
       durum:'KESIM_BEKLIYOR',kesilen_kg:0,kesilen_mt:0,kesilen_adet:0,hedef:'KONFEKSIYON',konf_panel:true,
       pipeline:DD_PIPELINE,kaynak:'DOKUMA_PANEL',note:'Dokuma Depo → Konfeksiyon sevk · '+miktar
     }};
 }
-async function ddSevkKaydet(sid,ki,onayli){
-  const rid=sid+'-'+ki;
+async function ddSevkKaydet(sid,ki,onayli,bh){
+  const rid=sid+'-'+ki+(bh?'-b'+bh:'');
   const uyar=(m,sure)=>{showToast(m,sure||3000);ddSevkDurum(rid,esc(m),'hata');};
   if(!ddSevkYetkili()){uyar('Sevk için oturum açın');return;}
   if(navigator.onLine===false){uyar('📡 İnternet yok — sevk yapılamaz');return;}
-  const r=ddSatirBul(sid,ki);if(!r)return;
+  const r=ddSatirBul(sid,ki,bh);if(!r)return;
   const mEl=document.getElementById('dd-m-'+rid),iEl=document.getElementById('dd-i-'+rid),uEl=document.getElementById('dd-u-'+rid),btn=document.getElementById('dd-btn-'+rid);
   const mt=sayiOku(mEl?.value),ikinci=sayiOku(iEl?.value),ucuncu=r.tip3?sayiOku(uEl?.value):0;
   /* Metre kalemde (metre + kg) sevkte kg İSTEĞE BAĞLI (17.10.2026, kullanıcı: açık metre siparişlerinde bundan sonra kg da girilir,
      eski toplar kg'siz kalır — zorunlu olsaydı depodaki kg'siz toplar sevk edilemezdi) */
-  const kgSerbest=!r.kumas&&siparisKalemBirim(r.kalem)==='MT'&&r.tip==='KG';
+  const kgSerbest=r.boya?true:(!r.kumas&&siparisKalemBirim(r.kalem)==='MT'&&r.tip==='KG');   /* E3b: boyalıda kg isteğe bağlı */
   if(mt<=0){uyar('Metre girin');mEl?.focus();return;}
   if(r.tip!=='MT'&&ikinci<=0&&!kgSerbest){uyar(r.tip==='KG'?'KG girin':'Adet girin');iEl?.focus();return;}
   if(r.tip3&&ucuncu<=0){uyar('Adet girin');uEl?.focus();return;}
@@ -4864,9 +5170,16 @@ async function ddSevkKaydet(sid,ki,onayli){
   if(btn){btn.disabled=true;btn.textContent='…';}
   try{
     /* Taze kalan: başka tablet / ana program az önce sevk etmiş olabilir */
-    const[taze,defter]=await Promise.all([kdDokumaOkuTaze(sid),ddDefterOku({sid,ki})]);
-    const kal=ddKalan(ddKalemGiris((taze.kd||{}).urunler?.[ki]),defter.get(String(sid)+'|'+ki));
-    if(!kal){showToast('Bu kalemden depoda mal kalmamış — liste yenileniyor',3200);await ddRender(true);return;}
+    let kal;
+    if(r.boya){
+      /* E3b: sınır boyalı kovanın taze kalanı (SQL kapısı da aynı sınırı uygular) */
+      const t=[...(await ddBoyaliOku({sid,ki})).values()].find(x=>ddKovaKisa(x)===r.bh);
+      kal=t&&(t.kalan.mt>0.0005||t.kalan.kg>0.0005)?{mt:Math.max(0,t.kalan.mt),kg:Math.max(0,t.kalan.kg),ad:0}:null;
+    }else{
+      const[taze,defter]=await Promise.all([kdDokumaOkuTaze(sid),ddDefterOku({sid,ki})]);
+      kal=ddKalan(ddKalemGiris((taze.kd||{}).urunler?.[ki]),defter.get(String(sid)+'|'+ki));
+    }
+    if(!kal){showToast(r.boya?'Bu partiden depoda mal kalmamış — liste yenileniyor':'Bu kalemden depoda mal kalmamış — liste yenileniyor',3200);await ddRender(true);return;}
     const fazla=mt>kal.mt+0.001||((r.tip==='ADET'||r.tip3==='ADET')&&ad>kal.ad)||(r.tip==='KG'&&kg>kal.kg+0.001);
     if(fazla){
       Object.assign(r,{mt:kal.mt,kg:kal.kg,ad:kal.ad});
@@ -4882,10 +5195,12 @@ async function ddSevkKaydet(sid,ki,onayli){
     }
     /* Onay sayfanın İÇİNDE sorulur (confirm penceresi yok): "Evet, sevk et" aynı kontrolleri yeniden geçer */
     if(!onayli){
-      ddSevkDurum(rid,`<div>${esc(r.sno)} · ${esc(r.etiket)}<br><span style="font-size:15px">${esc(miktar)}</span> — Konfeksiyon'a sevk edilsin mi?</div>
+      /* E3b (O12): farklı parti açıksa uyarı aynı onayda (engel değil) */
+      const fark=r.boya?await ddPartiFarki(sid,ki,r.boya.parti):[];
+      ddSevkDurum(rid,`<div>${esc(r.sno)} · ${esc(r.etiket)}${r.boya?'<br>'+esc(ddBoyaMetni(r)):''}<br><span style="font-size:15px">${esc(miktar)}</span> — Konfeksiyon'a sevk edilsin mi?</div>${fark.length?`<div style="color:var(--red);font-weight:800;margin-top:6px">⚠ Bu kalemde Kesim önünde ${esc(fark.join(', '))} partisi açık; gönderdiğiniz ${esc(r.boya.parti)} farklı parti.</div>`:''}
         <div style="font-weight:500;color:var(--text3);font-size:11px">Depodan düşer, Konfeksiyon'da kesim önünde bekleyen mal olur. Kayıt adınızla tutulur.</div>
         <div style="display:flex;gap:6px;margin-top:9px">
-          <button type="button" class="gk-btn" style="flex:1;padding:13px 0;font-size:14px" onclick="ddSevkKaydet('${esc(String(sid))}',${ki},true)">✔ Evet, sevk et</button>
+          <button type="button" class="gk-btn" style="flex:1;padding:13px 0;font-size:14px" onclick="ddSevkKaydet(${ddKalemArgKaydet(r,true)})">✔ Evet, sevk et</button>
           <button type="button" class="bs-btn" style="padding:13px 16px" onclick="ddSevkDurum('${esc(rid)}','')">Vazgeç</button>
         </div>`);
       const d2=document.getElementById('dd-durum-'+rid);
@@ -4903,32 +5218,34 @@ async function ddSevkKaydet(sid,ki,onayli){
     const stokKodu=(r.kumas&&r.kumas.kod)||String(k0.kod||k0.stok_kodu||'').trim()||String(k0.ad||k0.kod||'').trim().slice(0,48);
     const renk=r.kumas?'HAM':String(k0.renk||'').trim();
     const urun=r.kumas?r.kumas.yalin:(k0.ad||k0.kod||'Kumaş');
-    const ana=[String(sip.firma||'').trim(),urun,renk].filter(Boolean).join(' — ');
+    const renkYaz=r.boya?(r.boya.renk||renk):renk;   /* E3b: boyalı satırın rengi boya rengi (başlıkta da, ana programla aynı) */
+    const ana=[String(sip.firma||'').trim(),urun,renkYaz].filter(Boolean).join(' — ');
     const kumasCinsi=sno?`${ana} (${sno})`:ana;
+    const boyaTag=r.boya?`${ortakDepoBoyaliEtiket()}[BOYA_IS:${r.boya.isId}][PARTI:${r.boya.parti}]${r.boya.k2?'[K2]':''}`:'';   /* E3b (O10): [BOYA_GRUP] YOK */
     const ddSatir={
-      stok_kodu:stokKodu,kumas_cinsi:kumasCinsi,lot_no:sno,siparis_sno:sno,kumas_rengi:renk,firma:sip.firma||'',
+      stok_kodu:stokKodu,kumas_cinsi:kumasCinsi,lot_no:sno,siparis_sno:sno,kumas_rengi:renkYaz,firma:sip.firma||'',
       siparis_id:coerceSiparisIdForDb(sid),kalem_idx:ki,
       miktar_mt:-mt,miktar_kg:kg>0?-kg:0,cuval_sayisi:ad>0?ad:0,
       islem_turu:'ÇIKIŞ',kaynak_birim:'DOKUMA_DEPO_SEVK',updated_by:user,
-      notlar:`[DOKUMA_DEPO_SEVK]${DD_ETIKET}[SEVK_YER:KONFEKSIYON]${sno?`[LOT_NO:${sno}]`:''} DP:${sid}|${ki} · ${ts} · ${user} [SEVK_HEDEF_SIPARIS:${sid}] [KAYNAK:DOKUMA_PANEL]`,
-      islem_gecmisi:`✨ ${ts} — Dokuma Depo → Konfeksiyon (Dokuma Panel) · ${sno} kalem ${ki+1} · ${mt.toFixed(2)} mt / ${kg.toFixed(2)} kg / ${ad} adet · ${user}`
+      notlar:`[DOKUMA_DEPO_SEVK]${DD_ETIKET}${boyaTag}[SEVK_YER:KONFEKSIYON]${sno?`[LOT_NO:${sno}]`:''} DP:${sid}|${ki} · ${ts} · ${user} [SEVK_HEDEF_SIPARIS:${sid}] [KAYNAK:DOKUMA_PANEL]`,
+      islem_gecmisi:`✨ ${ts} — Dokuma Depo → Konfeksiyon (Dokuma Panel) · ${sno} kalem ${ki+1} · ${mt.toFixed(2)} mt / ${kg.toFixed(2)} kg / ${ad} adet · ${user}${r.boya?` · boyalı parti ${r.boya.parti}`:''}`
     };
     /* Konfeksiyon'a giden kayıt — ana programın KUMAS_GELIS'iyle aynı alanlar (Konfeksiyon Panel bunu okur); YAZMADAN kurulur
        (M5b 2. sürüm: defter satırı + KUMAS_GELIS tek denemede sorulur), yazım aşağıda aynen */
     const tip0=ikinciBirimTip(k0);
     /* M5b 2. sürüm karşılaştırma: sevkin bütün parçaları tek denemede (yalnız anahtar 'depo' KARSILASTIR; yazım değişmez) */
-    try{if(typeof yapiDepoDeneBekle==='function'){const d=ddKumasGelisSatir({now,user,defterId:null,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk,sip,miktar});await yapiDepoDeneBekle('DOKUMA_PANEL',[ddSatir],null,{tek_islem:true,kumas_gelis:{siparis_id:d.siparis_id,kalem_ad:d.kalem_ad,miktar:d.miktar,notlar:d.notlar}});}}catch(e){}
+    try{if(typeof yapiDepoDeneBekle==='function'){const d=ddKumasGelisSatir({now,user,defterId:null,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk:renkYaz,sip,miktar,boya:r.boya});await yapiDepoDeneBekle('DOKUMA_PANEL',[ddSatir],null,{tek_islem:true,kumas_gelis:{siparis_id:d.siparis_id,kalem_ad:d.kalem_ad,miktar:d.miktar,notlar:d.notlar}});}}catch(e){}
     /* M5 (anahtar depo YENI): defter satırı + KUMAS_GELIS kapıdan TEK işlemde (kalan sınırı veritabanında); eski yolda parça parça */
     const kapiTek=typeof yapiDepoYeniMi==='function'&&yapiDepoYeniMi();
     let dd,ddErr;
     if(kapiTek){
-      const d0=ddKumasGelisSatir({now,user,defterId:null,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk,sip,miktar});
+      const d0=ddKumasGelisSatir({now,user,defterId:null,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk:renkYaz,sip,miktar,boya:r.boya});
       const k=await yapiDepoEkle('DOKUMA_PANEL',[ddSatir],{tek_islem:true,kumas_gelis:{siparis_id:d0.siparis_id,kalem_ad:d0.kalem_ad,miktar:d0.miktar,notlar:d0.notlar}});
       dd=k.data;ddErr=k.error;
     }else({data:dd,error:ddErr}=await sb.from('kumas_stok').insert([ddSatir]).select('id'));
     if(ddErr)throw new Error('Sevk yazılamadı: '+ddErr.message);
     const defterId=dd?.[0]?.id;
-    const ks=ddKumasGelisSatir({now,user,defterId:defterId,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk,sip,miktar});
+    const ks=ddKumasGelisSatir({now,user,defterId:defterId,sid,ki,stokKodu,sno,kumasCinsi,tip0,kg,mt,ad,k0,renk:renkYaz,sip,miktar,boya:r.boya});
     const{error:akErr}=kapiTek?{error:null}:await sb.from('siparis_akis').insert([{...ks,notlar:JSON.stringify(ks.notlar)}]);
     if(akErr){
       const{error:geriErr}=await sb.from('kumas_stok').delete().eq('id',defterId);
@@ -4999,6 +5316,16 @@ async function ddSevklerOku(){
     if(j.pipeline!==DD_PIPELINE)return;
     l.push({id:r.id,sid:String(r.siparis_id),ki:parseInt(j.kalem_idx,10),t:Date.parse(j.ts||r.created_at||'')||0,j});
   });
+  /* E3b (O17): o günün boyahaneden dönüşleri (Simteks depoya giren) — yalnız görünür, buradan düzenlenmez; okunamazsa sevk listesi yine gösterilir */
+  try{
+    const{data:d2}=await sb.from('kumas_stok').select('id,created_at,notlar,miktar_mt,miktar_kg,kumas_cinsi,kumas_rengi,firma,lot_no')
+      .like('notlar','%'+ortakDepoBoyaliEtiket()+'%').like('notlar','%[BOYA_HAREKET:%')
+      .gte('created_at',bas.toISOString()).lt('created_at',bit.toISOString()).order('id',{ascending:false});
+    const donus=(d2||[]).filter(r=>(parseFloat(r.miktar_mt)||0)>0||(parseFloat(r.miktar_kg)||0)>0);
+    const bm=new Map(donus.map(r=>{const b=ortakDepoBoyaliOku(r.notlar);return[r.id,b];}));
+    await ddBoyaIsNoOku(new Map([...bm.values()].filter(Boolean).map((b,i)=>[i,b])));
+    donus.forEach(r=>l.push({id:'boya'+r.id,donus:r,boya:bm.get(r.id),t:Date.parse(r.created_at||'')||0,j:{}}));
+  }catch(e){}
   return l;
 }
 function ddSevkMiktar(m){
@@ -5011,6 +5338,10 @@ function ddSevkTip(j){return(parseInt(j?.adet,10)||0)>0?'ADET':((parseFloat(j?.k
     sipariş biriminde yalnız metre durur. Düzeltme formunda bunlar ayrı kutu — BOŞ bırakılırsa değişmez. */
 function ddSevkEkAlan(s){
   if(ddSevkTip(s?.j)!=='MT')return{kg:false,adet:false};
+  if(s?.j?.boya_is!=null){const e=ddSevkEkAlanKalem(s);return{kg:e.kg,adet:false};}   /* E3b: boyalı kumaşta adet yok */
+  return ddSevkEkAlanKalem(s);
+}
+function ddSevkEkAlanKalem(s){
   const sip=siparisler.find(x=>String(x.id)===String(s.sid));
   const k=sip?(parseKalemler(sip)[s.ki]||{}):null;
   if(!k||siparisKalemBirim(k)!=='MT')return{kg:false,adet:false};
@@ -5042,7 +5373,16 @@ function ddSevkEngeli(j){
   return'';
 }
 function ddSevkBul(id){return _ddSevkler.find(s=>String(s.id)===String(id))||null;}
+function ddDonusSatirHtml(s){
+  const r=s.donus,b=s.boya||{},saat=new Date(s.t).toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
+  const mik=[(parseFloat(r.miktar_mt)||0)?fmt(r.miktar_mt,1)+' m':'',(parseFloat(r.miktar_kg)||0)?fmt(r.miktar_kg,1)+' kg':''].filter(Boolean).join(' · ')||'—';
+  const alt=[saat,r.lot_no,ddIsAdi(b.isId),b.parti?'parti '+b.parti:'',b.k2?'2. kalite':'',r.firma].filter(Boolean).join(' · ');
+  return `<div class="dd-kalem">
+    <div class="dd-satir"><div class="dd-ad">🎨 Boyahaneden dönüş · ${esc([r.kumas_cinsi,r.kumas_rengi].filter(Boolean).join(' · '))}</div><div class="dd-mik">+${esc(mik)}</div></div>
+    <div class="dd-alt"><span>${esc(alt)}</span><span>Boyahane ekranından</span></div></div>`;
+}
 function ddSevkSatirHtml(s){
+  if(s.donus)return ddDonusSatirHtml(s);
   const j=s.j,id=esc(String(s.id)),tip=ddSevkTip(j),ph=tip==='KG'?'kg':'adet',ek=ddSevkEkAlan(s);
   const saat=new Date(s.t).toLocaleTimeString('tr-TR',{hour:'2-digit',minute:'2-digit'});
   const acilir=ddSevkDegistirebilirMi(s)&&!ddSevkEngeli(j);
@@ -5096,11 +5436,12 @@ function ddSevklerCiz(durum){
   if(!host)return;
   if(!currentUser){host.innerHTML='';return;}
   const gun=ddSevkGunu(),bugun=gun.getTime()===ddGunBasi().getTime();
-  const t=_ddSevkler.reduce((a,x)=>({mt:a.mt+(parseFloat(x.j.mt)||0),ad:a.ad+(parseInt(x.j.adet,10)||0),kg:a.kg+(parseFloat(x.j.kg)||0)}),{mt:0,ad:0,kg:0});
+  const sevkler=_ddSevkler.filter(x=>!x.donus);   /* E3b: dönüş satırları gün toplamına girmez */
+  const t=sevkler.reduce((a,x)=>({mt:a.mt+(parseFloat(x.j.mt)||0),ad:a.ad+(parseInt(x.j.adet,10)||0),kg:a.kg+(parseFloat(x.j.kg)||0)}),{mt:0,ad:0,kg:0});
   const govde=durum?.hata?`<div class="dd-kalem" style="font-size:11px;color:var(--red)">Sevkler okunamadı: ${esc(durum.hata)}</div>`
     :durum?.yukleniyor?'<div class="dd-kalem" style="font-size:11px;color:var(--text3)">Okunuyor…</div>'
     :!_ddSevkler.length?`<div class="dd-kalem" style="font-size:11px;color:var(--text3)">${bugun?'Bugün':'Bu gün'} Konfeksiyon'a sevk yok.</div>`
-    :`<div class="dd-kalem" style="font-size:11px;color:var(--text2)">Gün toplamı: <strong>${_ddSevkler.length}</strong> sevk · <strong>${fmt(t.mt,1)}</strong> m${t.ad?` · <strong>${fmt(t.ad,0)}</strong> adet`:''}${t.kg?` · <strong>${fmt(t.kg,1)}</strong> kg`:''}</div>`
+    :`<div class="dd-kalem" style="font-size:11px;color:var(--text2)">Gün toplamı: <strong>${sevkler.length}</strong> sevk · <strong>${fmt(t.mt,1)}</strong> m${t.ad?` · <strong>${fmt(t.ad,0)}</strong> adet`:''}${t.kg?` · <strong>${fmt(t.kg,1)}</strong> kg`:''}</div>`
       +_ddSevkler.map(ddSevkSatirHtml).join('');
   host.innerHTML=`<div class="card"><div class="dd-sip"><span class="gk-sno">Sevk edilenler</span>
     <span class="gk-firma">Konfeksiyon'a · ${esc(gun.toLocaleDateString('tr-TR',{weekday:'long'}))}</span></div>
@@ -5185,8 +5526,8 @@ async function ddSevkDuzenleKaydet(btn,akisId){
   const mt=sayiOku(document.getElementById('dd-sm-'+akisId)?.value),ikinci=sayiOku(document.getElementById('dd-si-'+akisId)?.value);
   const ekKgHam=ek.kg?String(document.getElementById('dd-sk-'+akisId)?.value||'').trim():'';
   const ekAdHam=ek.adet?String(document.getElementById('dd-sa-'+akisId)?.value||'').trim():'';
-  /* Sevkteki kuralın aynısı: metre ve ikinci birim dolu olmalı; sıfırlamak isteyen sevki siler */
-  if(mt<=0||(tip!=='MT'&&ikinci<=0)){
+  /* Sevkteki kuralın aynısı: metre ve ikinci birim dolu olmalı; sıfırlamak isteyen sevki siler (E3b: boyalıda kg isteğe bağlı) */
+  if(mt<=0||(tip!=='MT'&&ikinci<=0&&!(tip==='KG'&&s.j.boya_is!=null))){
     showToast((tip==='MT'?'Metre':'Metre ve '+(tip==='KG'?'kg':'adet'))+' dolu olmalı — sevki kaldırmak için 🗑 Sil',3200);
     return;
   }
@@ -5215,8 +5556,16 @@ async function ddSevkDuzenleKaydet(btn,akisId){
     if(defterAyni&&jAyni){showToast('Değişiklik yok',1800);ddSevkDuzenleKapat(akisId);return;}
     /* Artırma: depodaki kalan TAZE okunur — yeni miktar, kalan + sevkin eski miktarını aşamaz */
     if(yeni.mt>eski.mt+0.0005||yeni.kg>eski.kg+0.0005||yeni.adet>eski.adet){
-      const[taze,defterM]=await Promise.all([kdDokumaOkuTaze(z.sid),ddDefterOku({sid:z.sid,ki:z.ki})]);
-      const kal=ddKalan(ddKalemGiris((taze.kd||{}).urunler?.[z.ki]),defterM.get(z.sid+'|'+z.ki))||{mt:0,kg:0,ad:0};
+      const bd=ortakDepoBoyaliOku(d.notlar);
+      let kal;
+      if(bd){
+        /* E3b: boyalı sevkin sınırı kendi kovası (kalan + sevkin eski miktarı) */
+        const k=[...(await ddBoyaliOku({sid:z.sid,ki:z.ki})).values()].find(x=>x.isId===bd.isId&&x.parti===bd.parti&&x.k2===bd.k2);
+        kal=k?{mt:k.kalan.mt,kg:k.kalan.kg,ad:0}:{mt:0,kg:0,ad:0};
+      }else{
+        const[taze,defterM]=await Promise.all([kdDokumaOkuTaze(z.sid),ddDefterOku({sid:z.sid,ki:z.ki})]);
+        kal=ddKalan(ddKalemGiris((taze.kd||{}).urunler?.[z.ki]),defterM.get(z.sid+'|'+z.ki))||{mt:0,kg:0,ad:0};
+      }
       const ust={mt:kal.mt+eski.mt,kg:kal.kg+eski.kg,adet:kal.ad+eski.adet};
       if(yeni.mt>ust.mt+0.001||yeni.adet>ust.adet||yeni.kg>ust.kg+0.001){
         throw new Error('Depoda bu kadar mal yok — en çok '+ddSevkMiktar({mt:ust.mt,adet:tip==='ADET'||ek.adet?ust.adet:0,kg:tip==='KG'||ek.kg?ust.kg:0})+' sevk edilebilir');
@@ -5446,8 +5795,8 @@ window.kioskUyandi=karsilamaGoster;
    surum.json yalnız bu sayfadan YENİ damgalıysa dinlenir (zaman > PANEL_ZAMAN): html yüklenip surum.json
    unutulunca eski surum.json tableti boştayken 10 dk'da bir boşuna yeniden yüklüyordu. Aynı hedef için
    denemeler seyrekleşir (10 dk, 20, 40 … en çok 6 saat) — yeniden yükleme döngüsü üretimi durdurmasın. */
-const PANEL_SURUM='20261120-1bfcf193';
-const PANEL_ZAMAN=1795173364;
+const PANEL_SURUM='20261210-28cd51f7';
+const PANEL_ZAMAN=1796906150;
 /** Hangi sayfanın açık olduğu tabletten okunabilsin (karşılama sayfasının altında). */
 function panelSurumYazisi(){
   const t=new Date(document.lastModified||'');
