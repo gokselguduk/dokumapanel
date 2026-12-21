@@ -2,11 +2,17 @@ SIMTEKS DOKUMA PANELİ — GITHUB PAKETİ
 =======================================
 
 Bu klasörün İÇİNDEKİ dosyaları GitHub'a yükleyin (7 dosya).
+Sürüm: 20261221-3f07a8d2
 
   1) github.com → New repository (Private).
   2) "uploading an existing file" → bu klasördeki HER ŞEYİ seçip
      sürükleyin (klasörün kendisini değil, İÇİNDEKİLERİ).
   3) Commit changes.
+
+Yüklenince tablet 10 dakika içinde (ya da ekranı açılınca) kendini
+yeniler; karşılama sayfasının altında "Sürüm: 20261221-3f07a8d2" yazar.
+dokuma-panel klasöründeki dosyalar da AYNIDIR (sürüm ikisinde
+de gömülü) — hangisinden yüklerseniz yükleyin sonuç değişmez.
 
 BU PAKETTE YOK (bilerek)
   erp-config.js → Supabase adresi/anahtarı. GitHub'a asla yüklenmez.
