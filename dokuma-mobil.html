@@ -1706,10 +1706,62 @@ async function yapiRpc(ad, govde, tablolar) {
         if (d.ok && Array.isArray(tablolar) && _yapi.ortam && typeof _yapi.ortam.yayinla === 'function') {
             tablolar.forEach((t) => { try { _yapi.ortam.yayinla(t); } catch (e) {} });
         }
+        /* Kapı yazdı → platform kendi önbelleğini tazeler (ana program: konfeksiyon kabı; govde = gönderilen istek) */
+        if (d.ok && _yapi.ortam && typeof _yapi.ortam.yazildi === "function") { try { _yapi.ortam.yazildi(Array.isArray(tablolar) ? tablolar : [], govde || {}); } catch (e) {} }
         return d;
     } catch (e) {
         return { ok: false, err: 'ag', mesaj: String((e && e.message) || e) };
     }
+}
+
+/* ═══ KONFEKSİYON TEK YAZMA KAPISI (1c, SQL 34/3 erp_konf_yaz, 22.12.2026) ═════════════════════════════════════════════════
+   Kesim / yıkama / kalite kayıtları dört programda YALNIZ bu kapıdan yazılır: program bugünkü satırın aynısını gönderir, kapı denetler
+   (oturum, konfeksiyon yetkisi, sipariş + kalem, sayılar, akış türü, gördüğü hâl) ve hepsini tek işlemde yazar; aynı gid ikinci kez
+   yazılmaz (bağlantı koparsa aynı istek bir kez daha gider). Soru soran kurallar (sipariş aşımı, ikiz uyarısı) platformda kalır.
+   İşlemler: {tur:'ky_ekle', satir} · {tur:'ky_guncelle', id, yama, gordugu} · {tur:'akis_ekle', satir} · {tur:'akis_guncelle', id, yama,
+   gordugu} · {tur:'akis_sil', id}. Akış türleri = SQL erp_konf_kapi_akis_turu (bekçi karşılaştırır); listede olmayan tür eski yoldan. */
+const YAPI_KONF_AKIS_TURLERI = ['KALİTE KONTROL', 'KALITE KONTROL', 'KALİTE', 'KALITE', 'KK_GECEN', 'KALITE_DUZELTME', 'KALITE_HATALI',
+    'YIKAMA_FIS', 'YIKAMA_GELEN', 'YIKAMA_ONU_KAPAT', 'YIKAMA_ONU_EKLE', 'KESIM_SILINDI', 'KONF_LOG'];
+function yapiKonfAkisTuruMu(islem) { return YAPI_KONF_AKIS_TURLERI.includes(String(islem || '')); }
+function yapiKonfGid() { return 'kf-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10); }
+const YAPI_KONF_HATA = {
+    oturum: 'Oturum bulunamadı — çıkış yapıp yeniden girin.', yetki: 'Konfeksiyon kaydı için yetkiniz yok.',
+    kalem_yok: 'Sipariş kalemi bulunamadı (kalem silinmiş ya da sırası değişmiş olabilir).', kalem_kaydi: 'Sipariş kalemi değişmiş — sayfayı yenileyin.',
+    siparis_yok: 'Sipariş bulunamadı.', miktar: 'Adet geçersiz (eksi, kesirli ya da çok büyük).', not: 'Kayıt notu okunamadı.',
+    islem_turu: 'Bu kayıt türü konfeksiyon kapısından yazılmaz.', yok: 'Kayıt bulunamadı (silinmiş olabilir) — liste yenileniyor.',
+    cakisma: 'Kayıt arada başka bir cihazdan değişti.', kurulu_degil: 'Konfeksiyon yazma kapısı kurulu değil (SQL 34/3).',
+    ag: 'Bağlantı yok — kayıt yazılamadı.', bicim: 'Kayıt hazırlanamadı.'
+};
+/** Kapı cevabından kullanıcıya metin. */
+function yapiKonfHataMetni(c) {
+    if (!c) return YAPI_KONF_HATA.bicim;
+    if (c.err === 'yazim') return 'Kayıt yazılamadı: ' + String(c.detay || '');
+    return YAPI_KONF_HATA[c.err] || ('Kayıt yazılamadı (' + String(c.err || '?') + ')');
+}
+/** Kapıyı çağırır. Döner kapının cevabı: {ok, yeni, sonuc:[{tur, tablo, id, satir}]} ya da {ok:false, err, satir? (çakışmada güncel
+    satır), hata (metin)}. opts.gid: aynı işin yeniden denemesi (bekleyen kuyruk). Hiç fırlatmaz. */
+async function yapiKonfYaz(ekran, islemler, opts) {
+    const o = opts || {};
+    if (!Array.isArray(islemler) || !islemler.length) return { ok: false, err: 'bicim', hata: YAPI_KONF_HATA.bicim };
+    const gid = String(o.gid || yapiKonfGid());
+    const tablolar = [...new Set(islemler.map((x) => (/^ky_/.test(String(x && x.tur)) ? 'konf_kesim_yikama' : 'siparis_akis')))];
+    const govde = { p_istek: { gid, ekran: String(ekran || 'KONFEKSIYON').toUpperCase().replace(/[^A-Z_]/g, '_').slice(0, 40),
+        program: String((_yapi.ortam && _yapi.ortam.platform) || ''), islemler } };
+    let c = await yapiRpc('erp_konf_yaz', govde, tablolar);
+    if (!c.ok && c.err === 'ag') {   /* bağlantı koptu: aynı gid ile bir kez daha (yazıldıysa kapı ilk sonucu döner) */
+        await new Promise((r) => setTimeout(r, 900));
+        c = await yapiRpc('erp_konf_yaz', govde, tablolar);
+    }
+    if (!c.ok) c.hata = yapiKonfHataMetni(c);
+    return c;
+}
+/** Tek işlem yazar, yazılan satırı döner; olmazsa Error fırlatır (err / satir / ag alanlarıyla). */
+async function yapiKonfTekYaz(ekran, islem, opts) {
+    const c = await yapiKonfYaz(ekran, [islem], opts);
+    if (c.ok) return (c.sonuc && c.sonuc[0]) ? (c.sonuc[0].satir || { id: c.sonuc[0].id }) : null;
+    const e = new Error(c.hata);
+    e.err = c.err; e.satir = c.satir || null; e.ag = c.err === 'ag';
+    throw e;
 }
 
 /* ═══ M4 ÜRETİM YAZMA (dokuma) · KALICI YENİ YAPI (20.11.2026) ═══════════════════════════════════════════════════════════
@@ -1987,6 +2039,12 @@ var _yapiRecete = { parca: 150, sayac: { okuma: 0, hata: 0 } };
 /** Siparişlerin ürün ağacı kabı görünümden: Map(sid → kap; görünümde yoksa boş nesne) ya da null (okunamadı — çağıran önbelleğe yazmaz).
     Hiç fırlatmaz. */
 async function yapiReceteYeniKaplar(sids) {
+    return yapiKapGorunumOku('v_urun_agaci_kap', sids, _yapiRecete.sayac);
+}
+
+/** Sipariş başına tek kap döndüren görünümü okur (150'lik parçalar): Map(sid → kap; görünümde yoksa boş nesne) ya da null
+    (okunamadı — çağıran önbelleğe yazmaz). Hiç fırlatmaz. Ürün ağacı (v_urun_agaci_kap) ve konfeksiyon (v_konf_kap) aynı biçim. */
+async function yapiKapGorunumOku(gorunum, sids, sayac) {
     const c = yapiSb();
     if (!c || typeof c.from !== 'function') return null;
     const liste = [...new Set((sids || []).map((s) => String(s == null ? '' : s).trim()).filter((s) => /^\d+$/.test(s)))];
@@ -1994,19 +2052,57 @@ async function yapiReceteYeniKaplar(sids) {
     for (let i = 0; i < liste.length; i += _yapiRecete.parca) {
         const parca = liste.slice(i, i + _yapiRecete.parca);
         try {
-            const { data, error } = await c.from('v_urun_agaci_kap').select('siparis_id,kap').in('siparis_id', parca);
-            if (error) { _yapiRecete.sayac.hata++; return null; }
-            _yapiRecete.sayac.okuma++;
+            const { data, error } = await c.from(gorunum).select('siparis_id,kap').in('siparis_id', parca);
+            if (error) { if (sayac) sayac.hata++; return null; }
+            if (sayac) sayac.okuma++;
             parca.forEach((sid) => out.set(sid, {}));
             (data || []).forEach((r) => {
                 const k = r && r.kap;
                 out.set(String(r.siparis_id), k && typeof k === 'object' && !Array.isArray(k) ? k : {});
             });
         } catch (e) {
-            _yapiRecete.sayac.hata++;
+            if (sayac) sayac.hata++;
             return null;
         }
     }
+    return out;
+}
+
+/* ═══ KONFEKSİYON KABI · TEK YAZIM (SQL 34/2, 22.12.2026) ═════════════════════════════════════════════════════════════
+   KD_KONFEKSIYON kabı YALNIZ v_konf_kap'tan okunur: biçim eski kabın aynısı, ama kesim / yıkama / kalite / 2. kalite / tamir / imha
+   (ADET kalem) ve sevk (her kalem) + toplamlar KAYITLARDAN (kalem_durum + v_kalem_sevk + KALITE_HATALI). Öbür alanlar (dikim, koli,
+   fire, notlar …) eski kaptan aynen. Okuyucular: ana program + mobil 08 sbKdGet / sbKdGetMany / sbKdGetTipler, 10 rapor okuyucusu,
+   Konfeksiyon Panel getKd / getKdBatch. Okunamazsa null → çağıran önbelleğe yazmaz (siparis_akis'ten sayı okunmaz).
+   YAZMA: sayı alanları eski kaba YAZILMAZ (yapiKonfSayiAyikla); yalnız sayı olmayan alan değiştiyse satır güncellenir. Sayıyı
+   değiştiren tek şey kayıttır (kesim / yıkama satırı, kalite kaydı, depo hareketi) — kayıttan sonra kap görünümden yeniden okunur. */
+var _yapiKonf = { sayac: { okuma: 0, hata: 0 } };
+const YAPI_KONF_ADET_ALANLARI = ['kesilen', 'yikama_sevk', 'yikama_gelen', 'kk_gecen', 'iki_kalite', 'tamir', 'imha', 'iki_kalite_detay'];
+const YAPI_KONF_HER_KALEM_ALANLARI = ['sevk_edilen', 'sevk_adet'];
+const YAPI_KONF_TOPLAM_ALANLARI = ['kesim_toplam', 'kk_gecen', 'hatali_toplam', 'kalite_toplam', 'panel_yikama_sevk', 'panel_yikama_gelen', 'panel_sevk_toplam'];
+
+async function yapiKonfYeniKaplar(sids) {
+    return yapiKapGorunumOku('v_konf_kap', sids, _yapiKonf.sayac);
+}
+
+/** Yazılacak kap (yeni) içindeki, görünümün kayıttan hesapladığı sayı alanlarını eski satırdaki (eski) değerlerine geri koyar —
+    eski satırda yoksa alan atılır. adetliMi(i): kalem i ADET mi (bilinmiyorsa true). Yeni nesne döner, girdiler değişmez. */
+function yapiKonfSayiAyikla(yeni, eski, adetliMi) {
+    const duz = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+    const e = duz(eski) ? eski : {};
+    const out = duz(yeni) ? JSON.parse(JSON.stringify(yeni)) : {};
+    const geriKoy = (hedef, kaynak, alan) => {
+        if (Object.prototype.hasOwnProperty.call(kaynak, alan)) hedef[alan] = JSON.parse(JSON.stringify(kaynak[alan]));
+        else delete hedef[alan];
+    };
+    YAPI_KONF_TOPLAM_ALANLARI.forEach((a) => geriKoy(out, e, a));
+    Object.keys(out).forEach((k) => {
+        const m = /^kalem_(\d+)$/.exec(k);
+        if (!m || !duz(out[k])) return;
+        const ek = duz(e[k]) ? e[k] : {};
+        const alanlar = YAPI_KONF_HER_KALEM_ALANLARI.concat(typeof adetliMi === 'function' && adetliMi(Number(m[1])) === false ? [] : YAPI_KONF_ADET_ALANLARI);
+        alanlar.forEach((a) => geriKoy(out[k], ek, a));
+        if (!duz(e[k]) && !Object.keys(out[k]).length) delete out[k];
+    });
     return out;
 }
 
@@ -5499,8 +5595,8 @@ window.kioskUyandi=karsilamaGoster;
    surum.json yalnız bu sayfadan YENİ damgalıysa dinlenir (zaman > PANEL_ZAMAN): html yüklenip surum.json
    unutulunca eski surum.json tableti boştayken 10 dk'da bir boşuna yeniden yüklüyordu. Aynı hedef için
    denemeler seyrekleşir (10 dk, 20, 40 … en çok 6 saat) — yeniden yükleme döngüsü üretimi durdurmasın. */
-const PANEL_SURUM='20261221-3f07a8d2';
-const PANEL_ZAMAN=1797833271;
+const PANEL_SURUM='20261222-67d2b426';
+const PANEL_ZAMAN=1797929208;
 /** Hangi sayfanın açık olduğu tabletten okunabilsin (karşılama sayfasının altında). */
 function panelSurumYazisi(){
   const t=new Date(document.lastModified||'');
