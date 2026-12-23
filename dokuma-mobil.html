@@ -132,6 +132,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;backgrou
 .gk-ayni{font-size:11px;font-weight:700;color:var(--amber);background:rgba(217,119,6,.09);border-radius:7px;padding:5px 9px;margin:-2px 0 8px;line-height:1.4}
 .gk-bugun{font-size:11px;color:var(--text3);line-height:1.5;margin-top:8px}
 .gk-bugun strong{color:var(--text2)}
+.gk-tekrar{color:var(--amber);font-weight:700}
 /* Son girilen ürünler (23.12.2026) */
 .su-bas{font-size:10px;font-weight:800;letter-spacing:.8px;text-transform:uppercase;color:var(--text3);margin:4px 2px 7px}
 .su-grup{background:var(--surface);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin-bottom:8px}
@@ -546,31 +547,61 @@ function ortakKumasTopuEkBirim() {
 /** Dokuma topunda kg şüpheli mi (11.11.2026, kullanıcı: "1 gibi anlamsız kg girilince uyarı çıksın"). Metre başına gram makul
  *  aralığın dışındaysa şüpheli — ENGEL DEĞİL, platform sorar ("Doğru, kaydet" / "Düzelt"). Ölçüm 11.11: 1.342 topun gerçek
  *  kg'leri metre başına 250–980 g; 100 g'ın altındaki 151 topun hepsi 1–6 kg yazılmış yer tutucu (19.10'dan beri), 100–200 arası
- *  hiç yok. Yalnız metre ve kg ikisi de girilmişse bakılır. Dönüş: null (sorun yok) ya da { gm, alt, ust, yon: 'dusuk' | 'yuksek' }. */
+ *  hiç yok. Yalnız metre ve kg ikisi de girilmişse bakılır. Dönüş: null (sorun yok) ya da { gm, alt, ust, yon: 'dusuk' | 'yuksek' }.
+ *  23.12.2026 (kullanıcı onayı): girisler (kalemin KD_DOKUMA topları) verilirse ürünün KENDİ ağırlığına bakılır — 267 sorunun 266'sı
+ *  bilerek yazılan 1–9 kg'ydi, tek gerçek hata (SP778: 70 m / 407 kg) aralarında geçilmişti. En az 3 tartılmış top varsa: ortancanın
+ *  %60'ından az / 1,6 katından çoksa sorulur (dönüşte olagan = g/m). Yoksa genel aralık; tartısız (100 g altı) top o üründe zaten
+ *  varsa az kg yeniden sorulmaz. girisler bilinmiyorsa (undefined) yalnız genel aralık. */
 function ortakDokumaKgAraligi() {
     return { alt: 100, ust: 2000 };
 }
-function ortakDokumaKgSupheli(metre, kg) {
+/** Ürünün olağan ağırlığı: { gm: son 30 tartılmış topun ortancası (3'ten az tartılmışsa 0), tartisiz: 100 g altı top var mı } */
+function ortakDokumaKgOlagan(girisler) {
+    const a = ortakDokumaKgAraligi();
+    const gm = (Array.isArray(girisler) ? girisler : []).map(g => {
+        const m = ortakSayi(g && g.metre), k = ortakSayi(g && g.kg);
+        return m > 0 && k > 0 ? k * 1000 / m : 0;
+    });
+    const tarti = gm.filter(x => x >= a.alt && x <= a.ust).slice(-30).sort((x, y) => x - y);
+    return { gm: tarti.length >= 3 ? tarti[(tarti.length - 1) >> 1] : 0, tartisiz: gm.some(x => x > 0 && x < a.alt) };
+}
+function ortakDokumaKgSupheli(metre, kg, girisler) {
     const m = ortakSayi(metre), k = ortakSayi(kg);
     if (!(m > 0) || !(k > 0)) return null;
     const gm = k * 1000 / m;
+    const o = ortakDokumaKgOlagan(girisler);
+    if (o.gm > 0) {
+        if (gm >= o.gm * 0.6 && gm <= o.gm * 1.6) return null;
+        return { gm: Math.round(gm), alt: Math.round(o.gm * 0.6), ust: Math.round(o.gm * 1.6), yon: gm < o.gm ? 'dusuk' : 'yuksek', olagan: o.gm };
+    }
     const a = ortakDokumaKgAraligi();
     if (gm >= a.alt && gm <= a.ust) return null;
+    if (gm < a.alt && o.tartisiz) return null;
     return { gm: Math.round(gm), alt: a.alt, ust: a.ust, yon: gm < a.alt ? 'dusuk' : 'yuksek' };
 }
-/** Uyarının metni (dört program aynı cümle): satır = { etiket, metre, kg } */
+/** Uyarının metni (dört program aynı cümle): satır = { etiket, metre, kg, girisler } */
 function ortakDokumaKgUyariMetni(satirlar) {
     const say = (v) => String(Math.round(ortakSayi(v) * 10) / 10).replace('.', ',');
+    let genel = false, birKez = false;
     const bloklar = (satirlar || []).map(s => {
-        const r = ortakDokumaKgSupheli(s.metre, s.kg);
+        const r = ortakDokumaKgSupheli(s.metre, s.kg, s.girisler);
         if (!r) return '';
-        return (s.etiket ? s.etiket + '\n' : '') + say(s.metre) + ' m için ' + say(s.kg) + ' kg = metre başına ' + r.gm + ' gram ('
-            + (r.yon === 'dusuk' ? 'çok az' : 'çok fazla') + ')';
+        const bas = (s.etiket ? s.etiket + '\n' : '') + say(s.metre) + ' m için ' + say(s.kg) + ' kg';
+        const yon = r.yon === 'dusuk' ? 'çok az' : 'çok fazla';
+        if (r.olagan) {
+            const beklenen = r.olagan * ortakSayi(s.metre) / 1000;
+            return bas + ' (' + yon + ').\nBu üründe olağanı yaklaşık ' + (beklenen >= 10 ? String(Math.round(beklenen)) : say(beklenen)) + ' kg.';
+        }
+        genel = true;
+        if (r.yon === 'dusuk' && Array.isArray(s.girisler)) birKez = true;
+        return bas + ' = metre başına ' + r.gm + ' gram (' + yon + ')';
     }).filter(Boolean);
     if (!bloklar.length) return '';
     const a = ortakDokumaKgAraligi();
-    return '⚠ KG ŞÜPHELİ\n\n' + bloklar.join('\n\n') + '\n\nDokunan kumaşta metre başına ' + a.alt + '–' + a.ust
-        + ' gram beklenir. Kg\'yi tartıdan okuyup girin.\nKg gerçekten buysa "Doğru, kaydet"e basın.';
+    return '⚠ KG ŞÜPHELİ\n\n' + bloklar.join('\n\n') + '\n\n'
+        + (genel ? 'Dokunan kumaşta metre başına ' + a.alt + '–' + a.ust + ' gram beklenir. ' : '')
+        + 'Kg\'yi tartıdan okuyup girin.\nKg gerçekten buysa "Doğru, kaydet"e basın.'
+        + (birKez ? ' Tartılmamış topu bir kez kabul ederseniz bu üründe yeniden sorulmaz.' : '');
 }
 
 /** Girişte istenenlerin kısa yazımı: "m", "m + kg", "m + adet", "m + kg + adet". */
@@ -3815,9 +3846,10 @@ async function dokumaGirisEkle(siparisId,kalemIdx,metre,kg,adet,kimlik){
     if(!r.ok&&r.err==='ikiz'&&r.ikizler){
       const sip=siparisler.find(x=>String(x.id)===String(siparisId));
       const ad=kalemEtiket(parseKalemler(sip||{})[kalemIdx]||{},kalemIdx);
-      const ok=await sayfaSor('⚠ AYNI KALEME AYNI TOP SON '+DOKUMA_IKIZ_DK+' DAKİKADA GİRİLMİŞ\n\n'+(sip?.sno||'')+' · '+ad
+      /* 23.12.2026: ürün başına günde bir kez sorulur (489 soru → 215); sonraki aynı toplar kartta sayılır (gkBugunHtml) */
+      const ok=ikizBugunSoruldu(siparisId,kalemIdx)||await sayfaSor('⚠ AYNI KALEME AYNI TOP SON '+DOKUMA_IKIZ_DK+' DAKİKADA GİRİLMİŞ\n\n'+(sip?.sno||'')+' · '+ad
         +'\nGirmek istediğiniz: '+girisMiktarOzeti({metre,kg,adet})+'\n'+yapiUretimIkizSatirlari(r.ikizler).join('\n')
-        +'\n\nAynı topu ikinci kez giriyorsanız İPTAL edin — yoksa dokunan iki kez sayılır.\nGerçekten ayrı bir topsa "Ayrı top — kaydet"e basın.',{evet:'Ayrı top — kaydet',hayir:'İptal'});
+        +'\n\nAynı topu ikinci kez giriyorsanız İPTAL edin — yoksa dokunan iki kez sayılır.\nGerçekten ayrı bir topsa "Ayrı top — kaydet"e basın; bugün bu üründe yeniden sorulmaz, kaç kez girildiği kartta yazar.',{evet:'Ayrı top — kaydet',hayir:'İptal'});
       if(!ok){const e=new Error('İkiz top uyarısı — kayıt yapılmadı.');e.ikizIptal=true;throw e;}
       govde.ikiz_onay=yapiUretimIkizOnay(r.ikizler);giris.ikiz_onaylandi=govde.ikiz_onay;
       r=await yapiUretimYaz('yaz',govde);
@@ -3880,15 +3912,24 @@ function agHatasiMi(e){
 /* İKİZ TOP UYARISI (D-09): kural ve süre KAPIDA (erp_uretim_yaz 'ikiz' cevabı — dokumaGirisEkle sorar); bekleyen top gönderilirken
    sorulmaz ({atla:'kuyruk'}). Süre soru metninde. */
 const DOKUMA_IKIZ_DK=15;
+/** Bu üründe bugün "aynı top" sorusuna "ayrı top" denmiş mi — iz topun kendi kaydında (ikiz_onaylandi), ek kayıt / istek yok;
+    kap yüklü değilse false = sorulur. O top silinirse iz de gider, yeniden sorulur. */
+function ikizBugunSoruldu(siparisId,kalemIdx){
+  const bugun=new Date().toDateString();
+  return(kdCache[KD_TIP+'_'+siparisId]?.urunler?.[kalemIdx]?.girisler||[]).some(g=>g?.ikiz_onaylandi?.ts&&new Date(g.ikiz_onaylandi.ts).toDateString()===bugun);
+}
 
 /* Kg şüpheli uyarısı (11.11.2026, kullanıcı: "1 gibi anlamsız kg girilince uyarı çıksın"; kural + metin ORTAK:
    ortakDokumaKgSupheli / ortakDokumaKgUyariMetni — ana program 26 erpDokumaKgOnay aynısı). Şüpheli yoksa true; varsa sorar:
-   "Doğru, kaydet" → true, "Düzelt" → false. Engel değil, yalnız soru; internetsiz de sorar (veri okumaz). */
-async function dokumaKgOnay(siparisId,kalemIdx,metre,kg,etiket){
-  if(!ortakDokumaKgSupheli(metre,kg))return true;
+   "Doğru, kaydet" → true, "Düzelt" → false. Engel değil, yalnız soru; internetsiz de sorar (veri okumaz: ürünün önceki topları yüklü
+   kaptan, kap yoksa yalnız genel aralık). haricGid: düzeltilen top, ürünün olağan ağırlığına katılmaz. */
+async function dokumaKgOnay(siparisId,kalemIdx,metre,kg,etiket,haricGid){
+  const kap=kdCache[KD_TIP+'_'+siparisId];
+  const girisler=kap?(kap.urunler?.[kalemIdx]?.girisler||[]).filter(g=>g&&(!haricGid||g.gid!==haricGid)):undefined;
+  if(!ortakDokumaKgSupheli(metre,kg,girisler))return true;
   const sip=siparisler.find(x=>String(x.id)===String(siparisId));
   const ad=etiket||kalemEtiket(parseKalemler(sip||{})[kalemIdx]||{},kalemIdx);
-  return !!(await sayfaSor(ortakDokumaKgUyariMetni([{etiket:(sip?.sno?sip.sno+' · ':'')+ad,metre,kg}]),{evet:'Doğru, kaydet',hayir:'Düzelt'}));
+  return !!(await sayfaSor(ortakDokumaKgUyariMetni([{etiket:(sip?.sno?sip.sno+' · ':'')+ad,metre,kg,girisler}]),{evet:'Doğru, kaydet',hayir:'Düzelt'}));
 }
 
 /** Topu yazar; internet yoksa tablette sıraya alır. {bekliyor, giris} döner.
@@ -4326,7 +4367,9 @@ function gkBugunHtml(siparisId,kalemIdx){
   if(!l.length)return'';
   const say=(g,a)=>parseFloat(g[a])||0,t=a=>l.reduce((x,g)=>x+say(g,a),0);
   const tek=l.map(g=>[say(g,'metre'),say(g,'kg'),say(g,'adet')].filter(v=>v>0).map(v=>fmt(v)).join('/'));
-  return`Bugün <strong>${l.length} top</strong> · ${esc(girisMiktarOzeti({metre:t('metre'),kg:t('kg'),adet:t('adet')}))}<br>${tek.length>12?'… · ':''}${tek.slice(-12).join(' · ')}`;
+  /* son giriş bugünün öbür toplarıyla aynıysa kaç kez olduğu yazılır (ikiz sorusu ürün başına günde bir kez) */
+  const sg=l[l.length-1],ayni=l.filter(g=>['metre','kg','adet'].every(a=>say(g,a)===say(sg,a))).length;
+  return`Bugün <strong>${l.length} top</strong> · ${esc(girisMiktarOzeti({metre:t('metre'),kg:t('kg'),adet:t('adet')}))}${ayni>1?`<br><span class="gk-tekrar">Son giriş bugün ${ayni} kez girildi: ${esc(girisMiktarOzeti({metre:say(sg,'metre'),kg:say(sg,'kg'),adet:say(sg,'adet')}))}</span>`:''}<br>${tek.length>12?'… · ':''}${tek.slice(-12).join(' · ')}`;
 }
 
 async function urunAraRender(){
@@ -4708,7 +4751,7 @@ async function vgDuzenleKaydet(btn,gid){
   }
   const yeni={metre,kg:r.birimTip==='KG'?ikinci:0,adet:r.birimTip==='ADET'?Math.round(ikinci):(r.birimTip3?Math.round(ucuncu):0)};
   /* Kg şüpheli (11.11.2026, ORTAK kural) — "Düzelt" denirse düzeltme yazılmaz, kutular açık kalır */
-  if(!await dokumaKgOnay(r.siparisId,r.kalemIdx,yeni.metre,yeni.kg,r.etiket)){document.getElementById('vg-i-'+gid)?.focus();return;}
+  if(!await dokumaKgOnay(r.siparisId,r.kalemIdx,yeni.metre,yeni.kg,r.etiket,gid)){document.getElementById('vg-i-'+gid)?.focus();return;}
   const eskiTxt=btn.textContent;
   btn.disabled=true;btn.textContent='…';
   try{
@@ -6200,8 +6243,8 @@ window.kioskUyandi=karsilamaGoster;
    surum.json yalnız bu sayfadan YENİ damgalıysa dinlenir (zaman > PANEL_ZAMAN): html yüklenip surum.json
    unutulunca eski surum.json tableti boştayken 10 dk'da bir boşuna yeniden yüklüyordu. Aynı hedef için
    denemeler seyrekleşir (10 dk, 20, 40 … en çok 6 saat) — yeniden yükleme döngüsü üretimi durdurmasın. */
-const PANEL_SURUM='20261223-c1193ecf';
-const PANEL_ZAMAN=1798028404;
+const PANEL_SURUM='20261223-594bf519';
+const PANEL_ZAMAN=1798030265;
 /** Hangi sayfanın açık olduğu tabletten okunabilsin (karşılama sayfasının altında). */
 function panelSurumYazisi(){
   const t=new Date(document.lastModified||'');
